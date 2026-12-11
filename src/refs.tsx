@@ -3,7 +3,8 @@ import { Portal } from "solid-js/web"
 import type { Context, UiMenuEntry } from "@opencode/plugin/gui"
 import { latest } from "./queries"
 import { allowed, repoOf, type Actions } from "./actions"
-import type { ItemRef } from "./contract"
+import type { ItemRef, Overview } from "./contract"
+import { DEFAULT_HOST, hostOf, webUrl, withHost } from "./repo"
 import { findRefs, parseGitHubLink, parseItemUrl } from "./git"
 import { ItemCard } from "./item"
 
@@ -45,6 +46,14 @@ export function createRefs(ctx: Context, actions: Actions) {
     // The overview the panel and header chip already loaded, until a repository change invalidates it. A failure is not
     // cached, so the next mention asks again.
     return q.client.fetchQuery({ ...q.options.overview(directory), staleTime: Infinity }).then(repoOf, () => undefined)
+  }
+
+  // The servers a link or mention in the timeline may be on, from the overview the panel already loaded: a link to some
+  // other host is an ordinary link.
+  const hosts = () => {
+    const directory = ctx.sessions.current()?.directory
+    const overview = directory ? q.client.getQueryData<Overview>(q.keys.overview(directory)) : undefined
+    return overview?.remote ? [overview.remote.host] : []
   }
 
   const scan = () => {
@@ -100,7 +109,7 @@ export function createRefs(ctx: Context, actions: Actions) {
     if (!(event.target instanceof Element)) return undefined
     const anchor = event.target.closest("a[href]")
     if (anchor instanceof HTMLAnchorElement) {
-      const ref = parseItemUrl(anchor.href)
+      const ref = parseItemUrl(anchor.href, hosts())
       if (!ref || !anchor.closest(MARKDOWN)) return undefined
       return { ref: () => Promise.resolve(ref), element: anchor, rect: anchor.getBoundingClientRect() }
     }
@@ -117,7 +126,12 @@ export function createRefs(ctx: Context, actions: Actions) {
     if (!rect) return undefined
     const element = event.target
     return {
-      ref: () => (found.repo ? Promise.resolve(found.repo) : repoFor(element)).then((repo) => (repo ? { repo, number: found.number } : undefined)),
+      // `owner/repo#12` in text is on the session's server; a bare `#12` is the session's repository.
+      ref: () =>
+        repoFor(element).then((session) => {
+          const repo = found.repo ? withHost(found.repo, session ? hostOf(session) : DEFAULT_HOST) : session
+          return repo ? { repo, number: found.number } : undefined
+        }),
       element,
       rect,
     }
@@ -131,7 +145,7 @@ export function createRefs(ctx: Context, actions: Actions) {
     // Commit, CI and files links open their own tabs; issue and pull links go through the mention path below.
     const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null
     if (anchor instanceof HTMLAnchorElement && anchor.closest(MARKDOWN)) {
-      const link = parseGitHubLink(anchor.href)
+      const link = parseGitHubLink(anchor.href, hosts())
       if (link && (link.kind !== "item" || link.files)) {
         event.preventDefault()
         event.stopPropagation()
@@ -341,7 +355,7 @@ function RefMenu(props: { ctx: Context; actions: Actions; target: { ref: ItemRef
   const q = actions.queries
   const ref = props.target.ref
   const item = latest(q.query(() => q.options.item(ref)))
-  const url = () => item.latest?.url ?? `https://github.com/${ref.repo}/issues/${ref.number}`
+  const url = () => item.latest?.url ?? `${webUrl(ref.repo)}/issues/${ref.number}`
   const cwd = () => ctx.sessions.current()?.directory
   const run = (work: () => Promise<unknown>) => void work()
 

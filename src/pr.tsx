@@ -8,6 +8,7 @@ import { DiffList } from "./diff"
 import { DraftBar, DraftEntry, DraftNote, type Draft } from "./drafting"
 import { Chevron, Clamp, firstLine, Group, type Folds } from "./fold"
 import { parseGitHubLink, parsePatch } from "./git"
+import { hostOf } from "./repo"
 import { ago } from "./panel"
 
 type Entry =
@@ -528,7 +529,7 @@ export function PrChecks(props: { item: Item; actions: Actions; folds: Folds }) 
   }))
   const openCheck = (url: string | null) => {
     if (!url) return
-    const link = parseGitHubLink(url)
+    const link = parseGitHubLink(url, [hostOf(props.item.repo)])
     if (link?.kind === "run") return props.actions.openRun(link.repo, link.id, link.job)
     ctx.system.openExternal(url)
   }

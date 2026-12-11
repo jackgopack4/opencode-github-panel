@@ -122,7 +122,7 @@ test("parseWorktrees and the worktree of each branch", () => {
 })
 
 test("parseRemote", () => {
-  const expected = { name: "origin", owner: "anomalyco", repo: "opencode", web: "https://github.com/anomalyco/opencode" }
+  const expected = { name: "origin", host: "github.com", owner: "anomalyco", repo: "opencode", web: "https://github.com/anomalyco/opencode" }
   expect(parseRemote("origin", "git@github.com:anomalyco/opencode.git")).toEqual(expected)
   expect(parseRemote("origin", "https://github.com/anomalyco/opencode")).toEqual(expected)
   expect(parseRemote("origin", "ssh://git@github.com/anomalyco/opencode.git")).toEqual(expected)
@@ -131,10 +131,21 @@ test("parseRemote", () => {
   expect(parseRemote("origin", "https://github.com:443/anomalyco/opencode.git\r\n")).toEqual(expected)
   expect(parseRemote("origin", "org-123@github.com:anomalyco/opencode.git")).toEqual(expected)
   expect(parseRemote("origin", "git@github.com:anomalyco/opencode")).toEqual(expected)
-  expect(parseRemote("fork", "git@github.com:a.b/c.d.git")).toEqual({ name: "fork", owner: "a.b", repo: "c.d", web: "https://github.com/a.b/c.d" })
-  expect(parseRemote("origin", "git@gitlab.com:a/b.git")).toBeUndefined()
-  expect(parseRemote("origin", "https://github.com.evil.dev/a/b.git")).toBeUndefined()
+  expect(parseRemote("fork", "git@github.com:a.b/c.d.git")).toEqual({ name: "fork", host: "github.com", owner: "a.b", repo: "c.d", web: "https://github.com/a.b/c.d" })
   expect(parseRemote("origin", "https://github.com/a/b/c")).toBeUndefined()
+  expect(parseRemote("origin", "not a url")).toBeUndefined()
+})
+
+test("parseRemote on other hosts", () => {
+  const ghe = { name: "origin", host: "github.sc-corp.net", owner: "snap", repo: "tool", web: "https://github.sc-corp.net/snap/tool" }
+  expect(parseRemote("origin", "git@github.sc-corp.net:snap/tool.git")).toEqual(ghe)
+  expect(parseRemote("origin", "ssh://git@github.sc-corp.net/snap/tool.git")).toEqual(ghe)
+  expect(parseRemote("origin", "ssh://git@github.sc-corp.net:22/snap/tool")).toEqual(ghe)
+  expect(parseRemote("origin", "https://github.sc-corp.net/snap/tool.git")).toEqual(ghe)
+  expect(parseRemote("origin", "https://user:token@GitHub.SC-Corp.net/snap/tool/")).toEqual(ghe)
+  // Hosts are reported as they are; whether one is a GitHub the panel can use is decided by the backend.
+  expect(parseRemote("origin", "git@gitlab.com:a/b.git")?.host).toBe("gitlab.com")
+  expect(parseRemote("origin", "https://github.com.evil.dev/a/b.git")?.host).toBe("github.com.evil.dev")
 })
 
 describe("layout", () => {
@@ -196,7 +207,12 @@ describe("mentions", () => {
     expect(parseItemUrl("https://github.com/anomalyco/opencode/pull/59437/files")).toEqual({ repo: "anomalyco/opencode", number: 59437 })
     expect(parseItemUrl("https://github.com/anomalyco/opencode/issues/27167#issuecomment-1")).toEqual({ repo: "anomalyco/opencode", number: 27167 })
     expect(parseItemUrl("https://github.com/anomalyco/opencode/pulls")).toBeUndefined()
-    expect(parseItemUrl("https://example.com/a/b/pull/1")).toBeUndefined()
+    // With a list of hosts, only github.com and those count; without one the link is from GitHub's own answer.
+    expect(parseItemUrl("https://example.com/a/b/pull/1", [])).toBeUndefined()
+    expect(parseItemUrl("https://example.com/a/b/pull/1")).toEqual({ repo: "example.com/a/b", number: 1 })
+    expect(parseItemUrl("https://github.sc-corp.net/snap/tool/pull/7/files", ["github.sc-corp.net"])).toEqual({ repo: "github.sc-corp.net/snap/tool", number: 7 })
+    expect(parseItemUrl("https://github.sc-corp.net/snap/tool/issues/7", [])).toBeUndefined()
+    expect(parseItemUrl("https://github.com/a/b/issues/7", ["github.sc-corp.net"])).toEqual({ repo: "a/b", number: 7 })
   })
 })
 
@@ -210,6 +226,11 @@ test("parseGitHubLink", async () => {
   expect(parseGitHubLink("https://github.com/a/b/actions/runs/40")).toEqual({ kind: "run", repo: "a/b", id: 40, job: null })
   expect(parseGitHubLink("https://github.com/a/b")).toBeUndefined()
   expect(parseGitHubLink("https://github.com/a/b/tree/main")).toBeUndefined()
+  const hosts = ["github.sc-corp.net"]
+  expect(parseGitHubLink("https://github.sc-corp.net/a/b/actions/runs/40/job/41", hosts)).toEqual({ kind: "run", repo: "github.sc-corp.net/a/b", id: 40, job: 41 })
+  expect(parseGitHubLink("https://github.sc-corp.net/a/b/commit/abc1234", hosts)).toEqual({ kind: "commit", repo: "github.sc-corp.net/a/b", sha: "abc1234" })
+  expect(parseGitHubLink("https://github.sc-corp.net/a/b/pull/3/files", [])).toBeUndefined()
+  expect(parseGitHubLink("https://elsewhere.dev/a/b/pull/3/files", hosts)).toBeUndefined()
 })
 
 test("parsePatch", async () => {
@@ -256,6 +277,7 @@ describe("issue links", () => {
       { repo: "a/b", number: 3 },
       { repo: "c/d", number: 4 },
     ])
+    expect(closingRefs("Fixes https://github.sc-corp.net/snap/tool/issues/9")).toEqual([{ repo: "github.sc-corp.net/snap/tool", number: 9 }])
     expect(closingRefs("Related to #5, see #6. Prefix #7")).toEqual([])
     expect(closingRefs("<!-- Fixes #1 -->\nfixed #2")).toEqual([{ repo: undefined, number: 2 }])
   })

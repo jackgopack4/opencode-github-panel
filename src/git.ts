@@ -1,3 +1,4 @@
+import { DEFAULT_HOST, hostOf, normalizeHost, repoString, withHost } from "./repo"
 import type { Branch, Can, Check, Commit, FileChange, Issue, Item, ItemRef, Label, PullRequest, Pulls, Ref, Remote } from "./schemas"
 
 export const FIELD = "\x1f"
@@ -183,14 +184,16 @@ export function parseWorktrees(output: string): Map<string, string> {
 }
 
 /**
- * Reads a GitHub owner and repository from a remote URL, or undefined for other hosts: scp-like and ssh:// URLs (any
- * user, ssh.github.com on port 443 too), and https:// with or without credentials and port.
+ * Reads the host, owner and repository from a remote URL on any host: scp-like and ssh:// URLs (any user, ssh.github.com
+ * on port 443 too), and https:// with or without credentials and port. Whether the host is a GitHub the panel can talk to
+ * is for the caller to decide, since only it knows which servers gh is signed in to.
  */
 export function parseRemote(name: string, url: string): Remote | undefined {
   const match =
-    /^(?:[\w.-]+@|ssh:\/\/(?:[\w.-]+@)?|git\+ssh:\/\/(?:[\w.-]+@)?|https?:\/\/(?:[^@/]+@)?|git:\/\/)(?:www\.|ssh\.)?github\.com(?::\d+)?[:/]([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(url.trim())
-  if (!match?.[1] || !match[2]) return undefined
-  return { name, owner: match[1], repo: match[2], web: `https://github.com/${match[1]}/${match[2]}` }
+    /^(?:[\w.-]+@|ssh:\/\/(?:[\w.-]+@)?|git\+ssh:\/\/(?:[\w.-]+@)?|https?:\/\/(?:[^@/]+@)?|git:\/\/)([a-z0-9][a-z0-9.-]*)(?::\d+)?[:/]([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(url.trim())
+  if (!match?.[1] || !match[2] || !match[3]) return undefined
+  const host = normalizeHost(match[1])
+  return { name, host, owner: match[2], repo: match[3], web: `https://${host}/${match[2]}/${match[3]}` }
 }
 
 interface GhCheck {
@@ -426,7 +429,7 @@ export function parseItem(kind: Item["kind"], repo: string, item: GhItem): Item 
     links: (item.closedByPullRequestsReferences ?? item.closingIssuesReferences ?? []).flatMap((reference) => {
       const owner = reference.repository?.owner?.login
       const name = reference.repository?.name
-      return reference.number ? [{ repo: owner && name ? `${owner}/${name}` : repo, number: reference.number }] : []
+      return reference.number ? [{ repo: owner && name ? repoString(hostOf(repo), owner, name) : repo, number: reference.number }] : []
     }),
   }
 }
@@ -443,24 +446,39 @@ function checkOf(check: GhCheck): Check {
   return { name: check.name ?? check.context ?? "check", state, url: check.detailsUrl ?? check.targetUrl ?? null }
 }
 
-/** Reads an issue or pull request from a github.com URL, such as a link the agent wrote. */
-export function parseItemUrl(href: string): ItemRef | undefined {
-  const match = /^https?:\/\/(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/(\d+)(?:[/?#]|$)/.exec(href)
-  if (!match?.[1] || !match[2] || !match[3]) return undefined
-  return { repo: `${match[1]}/${match[2]}`, number: Number(match[3]) }
+/**
+ * The hosts a link in text may name: github.com always, and the server the panel is showing a repository of. Links from
+ * GitHub's own answers pass no list and are trusted.
+ */
+export type Hosts = readonly string[]
+
+const linkHost = (value: string | undefined, hosts: Hosts | undefined) => {
+  const host = value ? normalizeHost(value) : ""
+  return host && (!hosts || host === DEFAULT_HOST || hosts.some((known) => normalizeHost(known) === host)) ? host : undefined
 }
 
-/** What a github.com link points at that the panel can show itself. */
+const LINK = /^https?:\/\/([a-z0-9][a-z0-9.-]*(?::\d+)?)\/([\w.-]+)\/([\w.-]+)\/(.+)$/i
+
+/** Reads an issue or pull request from a GitHub URL on one of `hosts`, such as a link the agent wrote. */
+export function parseItemUrl(href: string, hosts?: Hosts): ItemRef | undefined {
+  const match = /^https?:\/\/([a-z0-9][a-z0-9.-]*(?::\d+)?)\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/(\d+)(?:[/?#]|$)/i.exec(href)
+  const host = linkHost(match?.[1], hosts)
+  if (!host || !match?.[2] || !match[3] || !match[4]) return undefined
+  return { repo: repoString(host, match[2], match[3]), number: Number(match[4]) }
+}
+
+/** What a GitHub link points at that the panel can show itself. */
 export type GitHubLink =
   | { readonly kind: "item"; readonly ref: ItemRef; readonly files: boolean }
   | { readonly kind: "commit"; readonly repo: string; readonly sha: string }
   | { readonly kind: "run"; readonly repo: string; readonly id: number; readonly job: number | null }
 
-export function parseGitHubLink(href: string): GitHubLink | undefined {
-  const match = /^https?:\/\/(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+)\/(.+)$/.exec(href)
-  if (!match?.[1] || !match[2] || !match[3]) return undefined
-  const repo = `${match[1]}/${match[2]}`
-  const rest = match[3].split(/[?#]/)[0] ?? ""
+export function parseGitHubLink(href: string, hosts?: Hosts): GitHubLink | undefined {
+  const match = LINK.exec(href)
+  const host = linkHost(match?.[1], hosts)
+  if (!host || !match?.[2] || !match[3] || !match[4]) return undefined
+  const repo = repoString(host, match[2], match[3])
+  const rest = match[4].split(/[?#]/)[0] ?? ""
   const commit = /^(?:pull\/\d+\/commits|commit)\/([0-9a-f]{7,40})/.exec(rest)
   if (commit?.[1]) return { kind: "commit", repo, sha: commit[1] }
   const run = /^actions\/runs\/(\d+)(?:\/(?:job|jobs)\/(\d+))?/.exec(rest)
@@ -490,13 +508,13 @@ export function issueFromBranch(branch: string): number | undefined {
   return number > 0 ? number : undefined
 }
 
-const CLOSING = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:([\w.-]+\/[\w.-]+)?#(\d{1,7})\b|https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/(\d{1,7})\b)/gi
+const CLOSING = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:([\w.-]+\/[\w.-]+)?#(\d{1,7})\b|https?:\/\/([a-z0-9][a-z0-9.-]*)\/([\w.-]+\/[\w.-]+)\/issues\/(\d{1,7})\b)/gi
 
 /** The issues a pull request body closes with GitHub's keywords ("Fixes #12", "closes owner/repo#3"), outside HTML comments. */
 export function closingRefs(body: string): { repo: string | undefined; number: number }[] {
   return [...body.replace(/<!--[\s\S]*?-->/g, "").matchAll(CLOSING)].map((match) => ({
-    repo: match[1] ?? match[3],
-    number: Number(match[2] ?? match[4]),
+    repo: match[1] ?? (match[4] ? withHost(match[4], match[3] ?? DEFAULT_HOST) : undefined),
+    number: Number(match[2] ?? match[5]),
   }))
 }
 

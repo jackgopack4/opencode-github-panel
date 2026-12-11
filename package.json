@@ -1,7 +1,7 @@
 {
   "name": "opencode-github-panel",
   "version": "0.2.3",
-  "description": "Git and GitHub for OpenCode Desktop: commit graph, branches, pull requests, reviews, CI, issues, triage and agent tools with an approval queue",
+  "description": "Git and GitHub (github.com and GitHub Enterprise) for OpenCode Desktop: commit graph, branches, pull requests, reviews, CI, issues, triage and agent tools with an approval queue",
   "keywords": [
     "opencode",
     "opencode-plugin",
@@ -14,13 +14,13 @@
   ],
   "license": "MIT",
   "author": "neriousy",
-  "homepage": "https://github.com/neriousy/opencode-github-panel#readme",
+  "homepage": "https://github.com/jackgopack4/opencode-github-panel#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/neriousy/opencode-github-panel.git"
+    "url": "git+https://github.com/jackgopack4/opencode-github-panel.git"
   },
   "bugs": {
-    "url": "https://github.com/neriousy/opencode-github-panel/issues"
+    "url": "https://github.com/jackgopack4/opencode-github-panel/issues"
   },
   "type": "module",
   "exports": {

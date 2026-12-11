@@ -10,6 +10,7 @@ type CloseReason = "completed" | "not_planned" | "duplicate"
 import type { definition } from "./definition"
 import { issueBranchName, issueFromBranch, pullFor, withClosing } from "./git"
 import type { Can } from "./schemas"
+import { repoString, webUrl } from "./repo"
 
 /** Whether GitHub lets the signed-in user do this. Unknown counts as yes: GitHub then refuses what is not allowed. */
 export const allowed = (item: { readonly can?: Can } | undefined, what: keyof Can) => item?.can?.[what] !== false
@@ -25,7 +26,7 @@ export function errorMessage(error: unknown) {
 
 /** The pull request a branch belongs to: an open one first, else the most recent. */
 export function repoOf(overview: Overview | null | undefined) {
-  return overview?.remote ? `${overview.remote.owner}/${overview.remote.repo}` : undefined
+  return overview?.remote ? repoString(overview.remote.host, overview.remote.owner, overview.remote.repo) : undefined
 }
 
 /** The last part of a folder's path, as the sidebar names a worktree. */
@@ -229,17 +230,17 @@ export function createActions(ctx: SetupContext<typeof definition>) {
     const id = tabId({ kind: "item", ref })
     if (section) focus.set(id, section)
     if (!section) focus.delete(id)
-    openTab({ kind: "item", ref }, `https://github.com/${ref.repo}/issues/${ref.number}`, keep)
+    openTab({ kind: "item", ref }, `${webUrl(ref.repo)}/issues/${ref.number}`, keep)
   }
 
   const openRun = (repo: string, id: number, job?: number | null) => {
     const key = tabId({ kind: "run", repo, id })
     if (job) focus.set(key, String(job))
     if (!job) focus.delete(key)
-    openTab({ kind: "run", repo, id }, `https://github.com/${repo}/actions/runs/${id}`)
+    openTab({ kind: "run", repo, id }, `${webUrl(repo)}/actions/runs/${id}`)
   }
 
-  const openCommit = (repo: string, sha: string) => openTab({ kind: "commit", repo, sha }, `https://github.com/${repo}/commit/${sha}`)
+  const openCommit = (repo: string, sha: string) => openTab({ kind: "commit", repo, sha }, `${webUrl(repo)}/commit/${sha}`)
 
   /** The section a tab was asked to show first, once. */
   const takeFocus = (target: TabTarget) => {

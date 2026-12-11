@@ -2,6 +2,9 @@
 
 A Git and GitHub side panel for OpenCode Desktop, in the spirit of GitLens.
 
+> This is a fork of [neriousy/opencode-github-panel](https://github.com/neriousy/opencode-github-panel) that also works
+> with **GitHub Enterprise** servers, next to github.com. See [GitHub Enterprise](#github-enterprise).
+
 The panel has a top bar for the repository (name, the four tabs, an inbox bell with the unread count, and a menu with
 fetch, workflow runs and open on GitHub). Branch details appear only on the two local tabs.
 
@@ -115,6 +118,29 @@ that cannot change (files per head commit, finished runs and their logs). Writes
 The panel polls git every 4 seconds while it is visible. It needs `git`, and `gh` signed in
 (`gh auth login`) for GitHub features, on the machine that hosts the repository.
 
+## GitHub Enterprise
+
+The panel works with github.com and with GitHub Enterprise servers, picked **per repository from its git remotes**: a
+checkout whose `origin` is `git@github.example.com:team/tool.git` talks to `github.example.com`, one whose remote is on
+github.com talks to github.com, and you can use both in the same window.
+
+- **Which hosts count.** github.com, every host `gh` is signed in to (`gh auth status`), and `GH_HOST`. A remote on any
+  other host (GitLab, Bitbucket, a plain git server) is not treated as GitHub. Sign in to a server with
+  `gh auth login --hostname github.example.com`. Of several remotes, `origin` is preferred.
+- **Requests.** REST goes to `https://HOST/api/v3`, GraphQL to `https://HOST/api/graphql` (github.com keeps
+  `api.github.com`), each with the token `gh auth token --hostname HOST` returns. Every `gh` command names its host
+  explicitly, so a set `GH_HOST` (common when work uses one enterprise server) never sends a github.com repository to the
+  wrong server. Pull requests, issues, reviews, CI runs, the agent tools and the inbox all follow the repository's host.
+- **Names.** A repository is `owner/name` on github.com and `host/owner/name` elsewhere, the form `gh --repo` takes. In the
+  agent's tools and in text, a bare `owner/name` or `owner/name#12` means the session's own server; write
+  `github.com/owner/name` to reach github.com from a session on an enterprise server.
+- **Inbox.** The bell shows the notifications, review requests, assigned issues and pull requests of the server of the
+  repository on screen.
+- **Links.** `#12`, `owner/repo#12` and issue, pull, commit and Actions links in the session timeline open in the panel
+  when they are on github.com or on the session's server.
+- **Version.** Tested against GitHub Enterprise Server 3.19. The queries use `stateReason`, `issueOrPullRequest` and
+  `viewerPermission`, which older servers may lack.
+
 ## Remote servers
 
 When the desktop app on one machine (say Windows) is connected to an OpenCode server on another (say a Mac), git and gh
@@ -151,7 +177,7 @@ chip in the session header.
 ### From source
 
 ```bash
-git clone https://github.com/neriousy/opencode-github-panel
+git clone https://github.com/jackgopack4/opencode-github-panel
 cd opencode-github-panel
 bun install
 bun run build      # dist/gui-experimental.cjs
@@ -164,7 +190,7 @@ and list the folder instead of the package name: `"plugins": ["/path/to/opencode
 
 ```bash
 bun run typecheck
-bun test                        # parsers, the graph layout, branch clean-up and agent action plans
+bun test                        # parsers, repository names and hosts, the graph layout, branch clean-up and agent action plans
 bun scripts/smoke.ts <repo>     # runs the main-process code against a repository, outside Electron
 ```
 

@@ -10,6 +10,7 @@ import type { definition, View } from "./definition"
 import { closingRefs, parseItemUrl, pullFor } from "./git"
 import { layout, type GraphEdge, type GraphRow } from "./graph"
 import { InboxView } from "./inbox"
+import { DEFAULT_HOST } from "./repo"
 import { IssueIcon, ItemHover } from "./item"
 import { RunsView } from "./run"
 import { SearchList } from "./search"
@@ -80,6 +81,8 @@ export function GitPanel(props: { session: MountedSession; actions: Actions }) {
   )
   const overview = stable(() => overviewQuery.latest)
   const cwd = () => overview()?.root ?? props.session.directory
+  // The inbox is a server's, so it follows the repository on screen; with no GitHub remote it is github.com's.
+  const host = () => overview()?.remote?.host ?? DEFAULT_HOST
 
   const pullsQuery = latest(q.query(() => ({ ...q.options.pulls(cwd()), enabled: !!overview()?.remote, refetchInterval: poll(90_000) })))
   const pulls = stable(() => pullsQuery.latest)
@@ -95,7 +98,7 @@ export function GitPanel(props: { session: MountedSession; actions: Actions }) {
     () => q.invalidate(q.keys.outgoing(cwd())),
   )
 
-  const inbox = latest(q.query(() => ({ ...q.options.inbox(), refetchInterval: poll(120_000) })))
+  const inbox = latest(q.query(() => ({ ...q.options.inbox(host()), refetchInterval: poll(120_000) })))
   const agent = latest(q.query(() => q.options.agent(props.session.id)))
 
   const refresh = () => q.invalidate(["git"])
@@ -208,7 +211,7 @@ export function GitPanel(props: { session: MountedSession; actions: Actions }) {
                 <div class="ghp-body">
                   <Switch>
                     <Match when={shown() === "inbox"}>
-                      <InboxView actions={props.actions} />
+                      <InboxView actions={props.actions} host={host()} />
                     </Match>
                     <Match when={shown() === "activity"}>
                       <ActivityView session={props.session} actions={props.actions} />

@@ -16,9 +16,11 @@ export type FileChange = typeof FileChange.Type
 
 export const Remote = Schema.Struct({
   name: Schema.String,
+  /** github.com, or the GitHub Enterprise server's host. */
+  host: Schema.String,
   owner: Schema.String,
   repo: Schema.String,
-  /** https://github.com/<owner>/<repo> */
+  /** https://<host>/<owner>/<repo> */
   web: Schema.String,
 })
 export type Remote = typeof Remote.Type
@@ -578,8 +580,8 @@ export const methods = {
   jobLog: { input: Schema.Struct({ repo: Schema.String, job: Schema.Number }), output: Schema.String },
   rerun: { input: Schema.Struct({ repo: Schema.String, id: Schema.Number, failed: Schema.Boolean }), output: Output },
   cancelRun: { input: Schema.Struct({ repo: Schema.String, id: Schema.Number }), output: Output },
-  inbox: { input: Schema.Struct({ fresh: Schema.Boolean }), output: Inbox },
-  markRead: { input: Schema.Struct({ thread: Schema.NullOr(Schema.String) }), output: Output },
+  inbox: { input: Schema.Struct({ fresh: Schema.Boolean, host: Schema.String }), output: Inbox },
+  markRead: { input: Schema.Struct({ thread: Schema.NullOr(Schema.String), host: Schema.String }), output: Output },
   createIssue: {
     input: Schema.Struct({ cwd: Schema.String, title: Schema.String, body: Schema.String }),
     output: Schema.String,

@@ -8,6 +8,7 @@ import { RunView } from "./run"
 import { parseTab, type TabTarget } from "./tabs"
 import type { definition } from "./definition"
 import { parseItemUrl, pullFor } from "./git"
+import { DEFAULT_HOST, withHost } from "./repo"
 import { IssueIcon, ItemView } from "./item"
 import { RunStatus } from "./pr"
 import { GitPanel, PrChip, PrIcon } from "./panel"
@@ -164,12 +165,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       run: async (cwd) => {
         const input = await ctx.dialogs.prompt({ title: ctx.t("command.openItem"), placeholder: "#123, owner/repo#123 or a GitHub URL" })
         if (!input) return
-        const url = parseItemUrl(input.trim())
+        const overview = await actions.git.overview({ cwd }).catch(() => null)
+        const url = parseItemUrl(input.trim(), overview?.remote ? [overview.remote.host] : [])
         if (url) return actions.openItem(url)
         // A repository needs its `#`, or `owner/repo123` would read as `owner/repo12#3`.
         const match = /^(?:([\w.-]+\/[\w.-]+)#|#?)(\d+)$/.exec(input.trim())
         if (!match?.[2]) return
-        const repo = match[1] ?? (await actions.git.overview({ cwd }).then(repoOf, () => undefined))
+        const repo = match[1] ? withHost(match[1], overview?.remote?.host ?? DEFAULT_HOST) : repoOf(overview)
         if (!repo) return ctx.toast.show({ variant: "error", title: ctx.t("toast.noRepo") })
         actions.openItem({ repo, number: Number(match[2]) })
       },
