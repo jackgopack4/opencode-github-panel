@@ -222,6 +222,18 @@ export function createActions(ctx: SetupContext<typeof definition>) {
       return
     }
     ctx.layout.open(`${ctx.id}:${tabId(target)}`, session, { tab: keep ? "select" : "preview", background: true })
+    if (!sideShown(session)) ctx.system.openExternal(fallback)
+  }
+
+  /**
+   * Whether the side region is open after opening a panel tab. The app opens it only for a session that has a tab in the
+   * window; a session opened from the Inbox tab layout has none, and the open then silently does nothing. Says so.
+   */
+  const sideShown = (session: NonNullable<ReturnType<typeof ctx.sessions.current>>) => {
+    // On a narrow window the panel is a view of its own, not the side region.
+    if (ctx.layout.narrow() || ctx.layout.side.opened(session)) return true
+    ctx.toast.show({ variant: "error", title: ctx.t("toast.noSidePanel"), description: ctx.t("toast.noSidePanel.description"), duration: 15_000 })
+    return false
   }
 
   // An open without a section clears an older request that no mount consumed (the tab was already open), so it does not
@@ -799,6 +811,7 @@ export function createActions(ctx: SetupContext<typeof definition>) {
     if (!session) return
     setPageRequest("activity")
     ctx.layout.open(`${ctx.id}:main`, session, { tab: "select" })
+    sideShown(session)
   }
 
   const copy = (text: string) =>
@@ -824,6 +837,7 @@ export function createActions(ctx: SetupContext<typeof definition>) {
     createPr,
     openPr,
     mergePr,
+    sideShown,
     openItem,
     openRun,
     openCommit,

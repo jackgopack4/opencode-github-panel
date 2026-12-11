@@ -99,7 +99,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
 
   const open = () => {
     const session = ctx.sessions.current()
-    if (session) ctx.layout.open(key, session, { tab: "select" })
+    if (!session) return
+    ctx.layout.open(key, session, { tab: "select" })
+    actions.sideShown(session)
   }
 
   ctx.add(MenuItem, (): MenuItem => {
@@ -143,7 +145,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       enabled: !!ctx.sessions.current(),
       run: () => {
         const session = ctx.sessions.current()
-        if (session) ctx.layout.toggle(key, session)
+        if (!session) return
+        ctx.layout.toggle(key, session)
+        if (ctx.layout.state(key, session) !== "closed") actions.sideShown(session)
       },
     }),
   )

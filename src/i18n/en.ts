@@ -426,6 +426,8 @@ export const en = {
   "toast.stashed": "Changes stashed",
   "toast.undone": "Last commit undone",
   "toast.noRepo": "Open a session in a Git repository first.",
+  "toast.noSidePanel": "The side panel can't open for this session",
+  "toast.noSidePanel.description": "OpenCode only opens plugin panels for a session that is a tab in the window, and the Inbox tab layout keeps none. Set Settings › Appearance › Tab layout to Horizontal or Vertical, or open the panel from a session that is a tab.",
   "toast.noPr": "No pull request for {{branch}}",
   ...search,
   ...item,
