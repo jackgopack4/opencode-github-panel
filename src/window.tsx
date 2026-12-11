@@ -99,9 +99,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
 
   const open = () => {
     const session = ctx.sessions.current()
-    if (!session) return
-    ctx.layout.open(key, session, { tab: "select" })
-    actions.sideShown(session)
+    if (session) actions.showInSide(session, () => ctx.layout.open(key, session, { tab: "select" }))
   }
 
   ctx.add(MenuItem, (): MenuItem => {
@@ -146,8 +144,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       run: () => {
         const session = ctx.sessions.current()
         if (!session) return
-        ctx.layout.toggle(key, session)
-        if (ctx.layout.state(key, session) !== "closed") actions.sideShown(session)
+        // Closing the panel needs nothing more; showing it goes through the tab check.
+        if (ctx.layout.state(key, session) === "visible") return ctx.layout.toggle(key, session)
+        actions.showInSide(session, () => ctx.layout.open(key, session, { tab: "select" }))
       },
     }),
   )

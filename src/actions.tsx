@@ -221,20 +221,50 @@ export function createActions(ctx: SetupContext<typeof definition>) {
       ctx.system.openExternal(fallback)
       return
     }
-    ctx.layout.open(`${ctx.id}:${tabId(target)}`, session, { tab: keep ? "select" : "preview", background: true })
-    if (!sideShown(session)) ctx.system.openExternal(fallback)
+    showInSide(
+      session,
+      () => ctx.layout.open(`${ctx.id}:${tabId(target)}`, session, { tab: keep ? "select" : "preview", background: true }),
+      () => ctx.system.openExternal(fallback),
+    )
   }
 
+  type Session = NonNullable<ReturnType<typeof ctx.sessions.current>>
+
   /**
-   * Whether the side region is open after opening a panel tab. The app opens it only for a session that has a tab in the
-   * window; a session opened from the Inbox tab layout has none, and the open then silently does nothing. Says so.
+   * Runs `work` once the session has a tab in the window. The app opens a plugin panel's side region only for a session
+   * that is a tab, and a session opened from the Inbox tab layout is not one, so the open would silently do nothing.
+   * Adding the tab is asynchronous (it lands in a transition), so wait for it to show up in the strip.
    */
-  const sideShown = (session: NonNullable<ReturnType<typeof ctx.sessions.current>>) => {
+  const withTab = (session: Session, work: () => void) => {
+    const has = () => ctx.tabs.list().some((tab) => tab.session?.id === session.id)
+    if (has()) return work()
+    ctx.tabs.open({ server: session.server.id, id: session.id })
+    const started = Date.now()
+    const wait = () => {
+      if (has()) return work()
+      if (Date.now() - started > 2000) {
+        console.warn("[github-panel] the session did not get a tab in the window; the side panel may not open", session.id)
+        return work()
+      }
+      setTimeout(wait, 40)
+    }
+    wait()
+  }
+
+  /** Whether the side region is open; otherwise says why, as the open that should have shown it did nothing. */
+  const sideShown = (session: Session) => {
     // On a narrow window the panel is a view of its own, not the side region.
     if (ctx.layout.narrow() || ctx.layout.side.opened(session)) return true
     ctx.toast.show({ variant: "error", title: ctx.t("toast.noSidePanel"), description: ctx.t("toast.noSidePanel.description"), duration: 15_000 })
     return false
   }
+
+  /** Opens a panel tab for the session and makes sure the side region shows it; `failed` runs when it could not. */
+  const showInSide = (session: Session, open: () => void, failed?: () => void) =>
+    withTab(session, () => {
+      open()
+      if (!sideShown(session)) failed?.()
+    })
 
   // An open without a section clears an older request that no mount consumed (the tab was already open), so it does not
   // apply the next time the tab mounts.
@@ -810,8 +840,7 @@ export function createActions(ctx: SetupContext<typeof definition>) {
     const session = ctx.sessions.current()
     if (!session) return
     setPageRequest("activity")
-    ctx.layout.open(`${ctx.id}:main`, session, { tab: "select" })
-    sideShown(session)
+    showInSide(session, () => ctx.layout.open(`${ctx.id}:main`, session, { tab: "select" }))
   }
 
   const copy = (text: string) =>
@@ -837,7 +866,7 @@ export function createActions(ctx: SetupContext<typeof definition>) {
     createPr,
     openPr,
     mergePr,
-    sideShown,
+    showInSide,
     openItem,
     openRun,
     openCommit,
