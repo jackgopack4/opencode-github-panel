@@ -83,7 +83,7 @@ export function createQueries(git: GitClient) {
     job: (repo: string, job: number) => ["gh", repo, "job", job] as const,
     commit: (repo: string, sha: string) => ["gh", repo, "commit", sha] as const,
     meta: (repo: string) => ["gh", repo, "meta"] as const,
-    inbox: () => ["inbox"] as const,
+    inbox: (host: string) => ["inbox", host] as const,
     agent: (sessionID: string) => ["agent", sessionID] as const,
     /** A pull request's draft reviews, which the server part keeps. */
     review: (ref: ItemRef) => ["review", ref.repo, ref.number] as const,
@@ -185,9 +185,9 @@ export function createQueries(git: GitClient) {
       queryFn: () => git.repoMeta({ repo }),
       staleTime: 5 * MINUTE,
     }),
-    inbox: () => ({
-      queryKey: keys.inbox(),
-      queryFn: () => git.inbox({ fresh: fresh(keys.inbox()) }),
+    inbox: (host: string) => ({
+      queryKey: keys.inbox(host),
+      queryFn: () => git.inbox({ fresh: fresh(keys.inbox(host)), host }),
       staleTime: 60 * SECOND,
     }),
     /** A session's agent actions. The server announces every change; while some run, polling covers a missed one. */

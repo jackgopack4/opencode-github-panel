@@ -10,6 +10,7 @@ type CloseReason = "completed" | "not_planned" | "duplicate"
 import type { definition } from "./definition"
 import { issueBranchName, issueFromBranch, pullFor, withClosing } from "./git"
 import type { Can } from "./schemas"
+import { repoString, webUrl } from "./repo"
 
 /** Whether GitHub lets the signed-in user do this. Unknown counts as yes: GitHub then refuses what is not allowed. */
 export const allowed = (item: { readonly can?: Can } | undefined, what: keyof Can) => item?.can?.[what] !== false
@@ -25,7 +26,7 @@ export function errorMessage(error: unknown) {
 
 /** The pull request a branch belongs to: an open one first, else the most recent. */
 export function repoOf(overview: Overview | null | undefined) {
-  return overview?.remote ? `${overview.remote.owner}/${overview.remote.repo}` : undefined
+  return overview?.remote ? repoString(overview.remote.host, overview.remote.owner, overview.remote.repo) : undefined
 }
 
 /** The last part of a folder's path, as the sidebar names a worktree. */
@@ -220,8 +221,50 @@ export function createActions(ctx: SetupContext<typeof definition>) {
       ctx.system.openExternal(fallback)
       return
     }
-    ctx.layout.open(`${ctx.id}:${tabId(target)}`, session, { tab: keep ? "select" : "preview", background: true })
+    showInSide(
+      session,
+      () => ctx.layout.open(`${ctx.id}:${tabId(target)}`, session, { tab: keep ? "select" : "preview", background: true }),
+      () => ctx.system.openExternal(fallback),
+    )
   }
+
+  type Session = NonNullable<ReturnType<typeof ctx.sessions.current>>
+
+  /**
+   * Runs `work` once the session has a tab in the window. The app opens a plugin panel's side region only for a session
+   * that is a tab, and a session opened from the Inbox tab layout is not one, so the open would silently do nothing.
+   * Adding the tab is asynchronous (it lands in a transition), so wait for it to show up in the strip.
+   */
+  const withTab = (session: Session, work: () => void) => {
+    const has = () => ctx.tabs.list().some((tab) => tab.session?.id === session.id)
+    if (has()) return work()
+    ctx.tabs.open({ server: session.server.id, id: session.id })
+    const started = Date.now()
+    const wait = () => {
+      if (has()) return work()
+      if (Date.now() - started > 2000) {
+        console.warn("[github-panel] the session did not get a tab in the window; the side panel may not open", session.id)
+        return work()
+      }
+      setTimeout(wait, 40)
+    }
+    wait()
+  }
+
+  /** Whether the side region is open; otherwise says why, as the open that should have shown it did nothing. */
+  const sideShown = (session: Session) => {
+    // On a narrow window the panel is a view of its own, not the side region.
+    if (ctx.layout.narrow() || ctx.layout.side.opened(session)) return true
+    ctx.toast.show({ variant: "error", title: ctx.t("toast.noSidePanel"), description: ctx.t("toast.noSidePanel.description"), duration: 15_000 })
+    return false
+  }
+
+  /** Opens a panel tab for the session and makes sure the side region shows it; `failed` runs when it could not. */
+  const showInSide = (session: Session, open: () => void, failed?: () => void) =>
+    withTab(session, () => {
+      open()
+      if (!sideShown(session)) failed?.()
+    })
 
   // An open without a section clears an older request that no mount consumed (the tab was already open), so it does not
   // apply the next time the tab mounts.
@@ -229,17 +272,17 @@ export function createActions(ctx: SetupContext<typeof definition>) {
     const id = tabId({ kind: "item", ref })
     if (section) focus.set(id, section)
     if (!section) focus.delete(id)
-    openTab({ kind: "item", ref }, `https://github.com/${ref.repo}/issues/${ref.number}`, keep)
+    openTab({ kind: "item", ref }, `${webUrl(ref.repo)}/issues/${ref.number}`, keep)
   }
 
   const openRun = (repo: string, id: number, job?: number | null) => {
     const key = tabId({ kind: "run", repo, id })
     if (job) focus.set(key, String(job))
     if (!job) focus.delete(key)
-    openTab({ kind: "run", repo, id }, `https://github.com/${repo}/actions/runs/${id}`)
+    openTab({ kind: "run", repo, id }, `${webUrl(repo)}/actions/runs/${id}`)
   }
 
-  const openCommit = (repo: string, sha: string) => openTab({ kind: "commit", repo, sha }, `https://github.com/${repo}/commit/${sha}`)
+  const openCommit = (repo: string, sha: string) => openTab({ kind: "commit", repo, sha }, `${webUrl(repo)}/commit/${sha}`)
 
   /** The section a tab was asked to show first, once. */
   const takeFocus = (target: TabTarget) => {
@@ -797,7 +840,7 @@ export function createActions(ctx: SetupContext<typeof definition>) {
     const session = ctx.sessions.current()
     if (!session) return
     setPageRequest("activity")
-    ctx.layout.open(`${ctx.id}:main`, session, { tab: "select" })
+    showInSide(session, () => ctx.layout.open(`${ctx.id}:main`, session, { tab: "select" }))
   }
 
   const copy = (text: string) =>
@@ -823,6 +866,7 @@ export function createActions(ctx: SetupContext<typeof definition>) {
     createPr,
     openPr,
     mergePr,
+    showInSide,
     openItem,
     openRun,
     openCommit,

@@ -1,5 +1,6 @@
 import type { ChangedFile, Inbox, InboxEntry, Job, RemoteCommit, RepoMeta, Reviews, Run, RunDetails, SearchItem, SearchPage } from "./schemas"
 import { stateReason, viewerCan } from "./git"
+import { apiPath, ghRepo, hostOf, ownerName, repoString, requireRepo } from "./repo"
 
 type ItemState = { state: "OPEN" | "CLOSED" | "MERGED"; reason?: "completed" | "not_planned" | "duplicate" }
 
@@ -25,16 +26,16 @@ const REVIEWS_QUERY = `query($owner:String!,$name:String!,$number:Int!){reposito
     comments(first:100){nodes{id author{login} body createdAt diffHunk}}}}}}}`
 
 interface Deps {
-  /** A GraphQL query over the backend's HTTPS connection (or gh without a token); throws on errors. */
-  graphql(query: string, variables: Record<string, string | number>): Promise<string>
+  /** A GraphQL query to `host` over the backend's HTTPS connection (or gh without a token); throws on errors. */
+  graphql(host: string, query: string, variables: Record<string, string | number>): Promise<string>
   /** A REST read's raw JSON, the same way. */
-  rest(path: string): Promise<string>
+  rest(host: string, path: string): Promise<string>
   /** A REST write with an optional JSON body, the same way. */
-  send(method: "POST" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<string>
-  /** Runs gh with --repo style arguments; it never reads the repository in the directory. */
-  gh(args: readonly string[]): Promise<string>
+  send(host: string, method: "POST" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<string>
+  /** Runs gh against `host` with --repo style arguments; it never reads the repository in the directory. */
+  gh(host: string, args: readonly string[]): Promise<string>
   /** Runs gh with `input` on its standard input, for request bodies that are more than flat fields. */
-  ghInput(args: readonly string[], input: string): Promise<string>
+  ghInput(host: string, args: readonly string[], input: string): Promise<string>
   /** An issue or pull request changed: drop caches and tell windows, with its new state when known. */
   changed(repo: string, number: number, state?: ItemState): void
   runChanged(repo: string, id: number): void
@@ -43,7 +44,8 @@ interface Deps {
 
 /** The GitHub-only methods of the Git Ipc: reviews, files, CI, metadata and the inbox. */
 export function createGitHub(deps: Deps) {
-  const gh = deps.gh
+  // Every repository argument is `HOST/owner/name`: a bare `owner/name` would go to whichever server GH_HOST names.
+  const gh = (repo: string, args: readonly string[]) => deps.gh(hostOf(repo), args)
   const meta = new Map<string, { time: number; value: Promise<RepoMeta> }>()
   // Values that only change through this plugin's own writes, or never: kept until `forget` drops them.
   const reviews = new Map<string, { time: number; value: Promise<Reviews> }>()
@@ -52,8 +54,8 @@ export function createGitHub(deps: Deps) {
   const finished = new Map<string, Promise<RunDetails>>()
   const logs = new Map<string, Promise<string>>()
   const runs = new Map<string, { time: number; value: Promise<Run[]> }>()
-  const inbox: { cached?: { time: number; value: Promise<Inbox> } } = {}
-  const viewer: { value?: Promise<string> } = {}
+  const inbox = new Map<string, { time: number; value: Promise<Inbox> }>()
+  const viewer = new Map<string, Promise<string>>()
 
   const change = async <T>(repo: string, number: number, work: () => Promise<T>, state?: ItemState) => {
     const outcome = await work().then(
@@ -85,10 +87,10 @@ export function createGitHub(deps: Deps) {
   }
 
   /** Every page of a REST list, 100 items at a time; `key` names the list in endpoints that wrap it in an object. */
-  const restAll = async <T>(path: string, pages = 30, key?: string): Promise<T[]> => {
+  const restAll = async <T>(host: string, path: string, pages = 30, key?: string): Promise<T[]> => {
     const all: T[] = []
     for (let page = 1; page <= pages; page++) {
-      const body: unknown = JSON.parse(await deps.rest(`${path}${path.includes("?") ? "&" : "?"}per_page=100&page=${page}`))
+      const body: unknown = JSON.parse(await deps.rest(host, `${path}${path.includes("?") ? "&" : "?"}per_page=100&page=${page}`))
       // SAFETY: the callers name endpoints that answer a list of T, bare or under `key`.
       const items = (key ? (body as Record<string, T[]>)[key] : body) as T[]
       all.push(...items)
@@ -97,12 +99,13 @@ export function createGitHub(deps: Deps) {
     return all
   }
 
-  const graphql = deps.graphql
+  const graphql = (repo: string, query: string, variables: Record<string, string | number>) => deps.graphql(hostOf(repo), query, variables)
 
-  const readInbox = async (): Promise<Inbox> => {
+  const readInbox = async (host: string): Promise<Inbox> => {
     // One GraphQL search each over the backend's connection, rather than a gh process per search.
     const search = (qualifiers: string, kind: "issue" | "pr", reason: string) =>
-      graphql(
+      deps.graphql(
+        host,
         `query($q:String!){search(query:$q,type:ISSUE,first:30){nodes{... on Issue{number title url updatedAt repository{nameWithOwner}} ... on PullRequest{number title url updatedAt repository{nameWithOwner}}}}}`,
         { q: `is:open ${kind === "pr" ? "is:pr" : "is:issue"} ${qualifiers} sort:updated-desc` },
       ).then((output) => {
@@ -113,7 +116,7 @@ export function createGitHub(deps: Deps) {
             ? [
                 {
                   thread: null,
-                  repo: item.repository.nameWithOwner,
+                  repo: qualified(host, item.repository.nameWithOwner),
                   number: item.number,
                   kind,
                   title: item.title,
@@ -127,7 +130,7 @@ export function createGitHub(deps: Deps) {
         )
       })
     const results = await Promise.allSettled([
-      deps.rest("notifications?per_page=50").then(parseNotifications),
+      deps.rest(host, "notifications?per_page=50").then((output) => parseNotifications(host, output)),
       search("review-requested:@me", "pr", "review_requested"),
       search("assignee:@me", "issue", "assign"),
       search("author:@me", "pr", "author"),
@@ -144,8 +147,8 @@ export function createGitHub(deps: Deps) {
   }
 
   const readReviews = async ({ repo, number }: { repo: string; number: number }): Promise<Reviews> => {
-      const [owner, name] = repo.split("/")
-      const output = await graphql(REVIEWS_QUERY, { owner: owner ?? "", name: name ?? "", number })
+      const { owner, name } = requireRepo(repo)
+      const output = await graphql(repo, REVIEWS_QUERY, { owner, name, number })
       // SAFETY: the query above selects exactly these fields.
       const pr = (JSON.parse(output) as { data: { repository: { pullRequest: GqlPull | null } | null } }).data.repository?.pullRequest
       if (!pr) throw new Error(`${repo}#${number} is not a pull request.`)
@@ -176,8 +179,8 @@ export function createGitHub(deps: Deps) {
       }
   }
 
-  const searchPage = async (q: string, cursor: string | null, first: number): Promise<SearchPage> => {
-    const output = await graphql(SEARCH_QUERY, { q, first, ...(cursor ? { after: cursor } : {}) })
+  const searchPage = async (host: string, q: string, cursor: string | null, first: number): Promise<SearchPage> => {
+    const output = await deps.graphql(host, SEARCH_QUERY, { q, first, ...(cursor ? { after: cursor } : {}) })
     // SAFETY: the query above selects exactly these fields.
     const data = (JSON.parse(output) as { data: { search: GqlSearch } }).data.search
     return {
@@ -190,7 +193,7 @@ export function createGitHub(deps: Deps) {
         return [
           {
             kind: pr ? "pr" : "issue",
-            repo: node.repository.nameWithOwner,
+            repo: qualified(host, node.repository.nameWithOwner),
             number: node.number,
             title: node.title,
             state: node.state === "MERGED" ? "MERGED" : node.state === "CLOSED" ? "CLOSED" : "OPEN",
@@ -217,7 +220,7 @@ export function createGitHub(deps: Deps) {
     // A pull request's files only change with a new head commit; the window passes the head it shows. Without one
     // there is nothing to tell a stale list by.
     prFiles: ({ repo, number, head }: { repo: string; number: number; head?: string }) => {
-      const read = () => restAll<GhFile>(apiPath(repo, `pulls/${number}/files`)).then((list) => list.map(fileOf))
+      const read = () => restAll<GhFile>(hostOf(repo), apiPath(repo, `pulls/${number}/files`)).then((list) => list.map(fileOf))
       return head ? keep(prFiles, `${repo}#${number}@${head}`, read, 50) : read()
     },
 
@@ -239,11 +242,11 @@ export function createGitHub(deps: Deps) {
       // Numbers go into the query text, so only positive integers; an issue number answers with no commits.
       const wanted = [...new Set(numbers)].filter((number) => Number.isSafeInteger(number) && number > 0).slice(0, 50)
       if (wanted.length === 0) return []
-      const [owner, name] = repo.split("/")
+      const { owner, name } = requireRepo(repo)
       const fields = wanted
         .map((number) => `p${number}:issueOrPullRequest(number:${number}){... on PullRequest{commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}`)
         .join(" ")
-      const output = await graphql(`query($owner:String!,$name:String!){repository(owner:$owner,name:$name){${fields}}}`, { owner: owner ?? "", name: name ?? "" })
+      const output = await graphql(repo, `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){${fields}}}`, { owner, name })
       // SAFETY: the query above selects these fields under one alias per number.
       const data = (JSON.parse(output) as { data: { repository: Record<string, { commits?: { nodes: { commit: { statusCheckRollup: { state: string } | null } }[] } } | null> } }).data.repository
       return Object.entries(data).map(([alias, pr]) => {
@@ -258,23 +261,23 @@ export function createGitHub(deps: Deps) {
     search: async ({ repo, kind, query, cursor }: { repo: string; kind: "issue" | "pr"; query: string; cursor: string | null }): Promise<SearchPage> => {
       // Newest first, as GitHub's own lists: an old issue with a fresh comment does not jump to the top.
       const sort = /(^|\s)sort:/.test(query) ? "" : " sort:created-desc"
-      return searchPage(`repo:${repo} is:${kind} ${query}${sort}`.trim(), cursor, 30)
+      return searchPage(hostOf(repo), `repo:${ownerName(repo)} is:${kind} ${query}${sort}`.trim(), cursor, 30)
     },
 
     /** Issues and pull requests together, for the agent's search tool. */
     searchAny: async ({ repo, query, cursor, limit }: { repo: string; query: string; cursor: string | null; limit: number }) => {
       const sort = /(^|\s)sort:/.test(query) ? "" : " sort:created-desc"
-      return searchPage(`repo:${repo} ${query}${sort}`.trim(), cursor, Math.min(100, Math.max(1, Math.floor(limit) || 30)))
+      return searchPage(hostOf(repo), `repo:${ownerName(repo)} ${query}${sort}`.trim(), cursor, Math.min(100, Math.max(1, Math.floor(limit) || 30)))
     },
 
     submitReview: ({ repo, number, event, body }: { repo: string; number: number; event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT"; body: string }) =>
       change(repo, number, () =>
-        gh([
+        gh(repo, [
           "pr",
           "review",
           String(number),
           "--repo",
-          repo,
+          ghRepo(repo),
           event === "APPROVE" ? "--approve" : event === "REQUEST_CHANGES" ? "--request-changes" : "--comment",
           ...(body ? ["--body", body] : []),
         ]),
@@ -283,6 +286,7 @@ export function createGitHub(deps: Deps) {
     replyThread: ({ repo, number, thread, body }: { repo: string; number: number; thread: string; body: string }) =>
       change(repo, number, () =>
         graphql(
+          repo,
           "mutation($thread:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$thread,body:$body}){comment{id}}}",
           { thread, body },
         ),
@@ -291,6 +295,7 @@ export function createGitHub(deps: Deps) {
     resolveThread: ({ repo, number, thread, resolved }: { repo: string; number: number; thread: string; resolved: boolean }) =>
       change(repo, number, () =>
         graphql(
+          repo,
           resolved
             ? "mutation($thread:ID!){resolveReviewThread(input:{threadId:$thread}){thread{id}}}"
             : "mutation($thread:ID!){unresolveReviewThread(input:{threadId:$thread}){thread{id}}}",
@@ -300,8 +305,10 @@ export function createGitHub(deps: Deps) {
 
     lineComment: (input: { repo: string; number: number; sha: string; path: string; line: number; side: "LEFT" | "RIGHT"; body: string }) =>
       change(input.repo, input.number, async () =>
-        gh([
+        gh(input.repo, [
           "api",
+          "--hostname",
+          hostOf(input.repo),
           apiPath(input.repo, `pulls/${input.number}/comments`),
           "-f",
           `body=${input.body}`,
@@ -322,11 +329,11 @@ export function createGitHub(deps: Deps) {
      */
     createReview: (input: { repo: string; number: number; sha: string; event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT"; body: string; comments: readonly ReviewThread[] }) =>
       change(input.repo, input.number, async () => {
-        const [owner, name] = apiPath(input.repo, "").split("/").slice(1, 3)
+        const { host, owner, name } = requireRepo(input.repo)
         const viaGraphql = async () => {
-          const found = await graphql("query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id}}}", {
-            owner: owner ?? "",
-            name: name ?? "",
+          const found = await graphql(input.repo, "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id}}}", {
+            owner,
+            name,
             number: input.number,
           })
           // SAFETY: the query above selects exactly this field.
@@ -340,7 +347,8 @@ export function createGitHub(deps: Deps) {
             body: comment.body,
           }))
           const output = await deps.ghInput(
-            ["api", "graphql", "--input", "-"],
+            host,
+            ["api", "graphql", "--hostname", host, "--input", "-"],
             JSON.stringify({
               query:
                 "mutation($input:AddPullRequestReviewInput!){addPullRequestReview(input:$input){pullRequestReview{url}}}",
@@ -353,7 +361,8 @@ export function createGitHub(deps: Deps) {
         const viaRest = () =>
           deps
             .ghInput(
-              ["api", "-X", "POST", apiPath(input.repo, `pulls/${input.number}/reviews`), "--input", "-", "--jq", ".html_url"],
+              host,
+              ["api", "--hostname", host, "-X", "POST", apiPath(input.repo, `pulls/${input.number}/reviews`), "--input", "-", "--jq", ".html_url"],
               JSON.stringify({
                 commit_id: input.sha,
                 event: input.event,
@@ -402,11 +411,11 @@ export function createGitHub(deps: Deps) {
         ...(input.milestone === null ? ["--remove-milestone"] : input.milestone !== undefined ? ["--milestone", input.milestone] : []),
       ]
       if (args.length === 0) return Promise.resolve("")
-      return change(input.repo, input.number, () => gh([input.kind, "edit", String(input.number), "--repo", input.repo, ...args]))
+      return change(input.repo, input.number, () => gh(input.repo, [input.kind, "edit", String(input.number), "--repo", ghRepo(input.repo), ...args]))
     },
 
     setDraft: ({ repo, number, draft }: { repo: string; number: number; draft: boolean }) =>
-      change(repo, number, () => gh(["pr", "ready", String(number), "--repo", repo, ...(draft ? ["--undo"] : [])])),
+      change(repo, number, () => gh(repo, ["pr", "ready", String(number), "--repo", ghRepo(repo), ...(draft ? ["--undo"] : [])])),
 
     repoMeta: async ({ repo }: { repo: string }) => {
       const cached = meta.get(repo)
@@ -416,10 +425,11 @@ export function createGitHub(deps: Deps) {
         failed.any = true
         return []
       }
+      const host = hostOf(repo)
       const value = Promise.all([
-        restAll<{ name: string; color: string }>(apiPath(repo, "labels"), 2).then((list) => list.map((label) => ({ name: label.name, color: label.color })), fallback),
-        restAll<{ login: string }>(apiPath(repo, "assignees")).then((list) => list.map((person) => person.login), fallback),
-        restAll<{ title: string }>(apiPath(repo, "milestones?state=open"), 1).then((list) => list.map((milestone) => milestone.title), fallback),
+        restAll<{ name: string; color: string }>(host, apiPath(repo, "labels"), 2).then((list) => list.map((label) => ({ name: label.name, color: label.color })), fallback),
+        restAll<{ login: string }>(host, apiPath(repo, "assignees")).then((list) => list.map((person) => person.login), fallback),
+        restAll<{ title: string }>(host, apiPath(repo, "milestones?state=open"), 1).then((list) => list.map((milestone) => milestone.title), fallback),
       ]).then(([labels, people, milestones]) => ({ labels, people, milestones }))
       remember(meta, repo, { time: Date.now(), value }, 20)
       // A partial answer still fills the editor, but the next open asks again.
@@ -432,7 +442,7 @@ export function createGitHub(deps: Deps) {
     commit: ({ repo, sha }: { repo: string; sha: string }) => keep(commits, `${repo}@${sha}`, async () => {
       // One request: the commit carries its first 300 files.
       // SAFETY: GitHub's commit endpoint answers these fields.
-      const commit = JSON.parse(await deps.rest(apiPath(repo, `commits/${sha}`))) as {
+      const commit = JSON.parse(await deps.rest(hostOf(repo), apiPath(repo, `commits/${sha}`))) as {
         sha: string
         html_url: string
         commit: { message: string; author: { name: string; date: string } | null }
@@ -457,7 +467,7 @@ export function createGitHub(deps: Deps) {
       if (!fresh && cached && Date.now() - cached.time < RUNS_TTL) return cached.value
       const value = deps
         // Without each run's pull requests, which GitHub is slow to gather.
-        .rest(apiPath(repo, `actions/runs?per_page=30&exclude_pull_requests=true${branch ? `&branch=${encodeURIComponent(branch)}` : ""}`))
+        .rest(hostOf(repo), apiPath(repo, `actions/runs?per_page=30&exclude_pull_requests=true${branch ? `&branch=${encodeURIComponent(branch)}` : ""}`))
         // SAFETY: GitHub's runs endpoint answers `workflow_runs`.
         .then((output) => (JSON.parse(output) as { workflow_runs: GhRun[] }).workflow_runs.map(runOf))
       remember(runs, key, { time: Date.now(), value }, 50)
@@ -473,8 +483,8 @@ export function createGitHub(deps: Deps) {
       if (done) return done
       const [run, jobs] = await Promise.all([
         // SAFETY: GitHub's run endpoint answers a run.
-        deps.rest(apiPath(repo, `actions/runs/${id}`)).then((output) => JSON.parse(output) as GhRun),
-        restAll<GhJob>(apiPath(repo, `actions/runs/${id}/jobs`), 5, "jobs"),
+        deps.rest(hostOf(repo), apiPath(repo, `actions/runs/${id}`)).then((output) => JSON.parse(output) as GhRun),
+        restAll<GhJob>(hostOf(repo), apiPath(repo, `actions/runs/${id}/jobs`), 5, "jobs"),
       ])
       const details: RunDetails = {
         run: runOf(run),
@@ -497,7 +507,7 @@ export function createGitHub(deps: Deps) {
     jobLog: async ({ repo, job }: { repo: string; job: number }) => {
       const known = logs.get(`${repo}#${job}`)
       if (known) return known
-      const raw = await deps.rest(apiPath(repo, `actions/jobs/${job}/logs`))
+      const raw = await deps.rest(hostOf(repo), apiPath(repo, `actions/jobs/${job}/logs`))
       // Drop the runner's timestamps and color codes; keep its ##[group] and ##[error] markers for the viewer.
       const output = raw
         .replace(/^\uFEFF/, "")
@@ -515,7 +525,7 @@ export function createGitHub(deps: Deps) {
     rerun: async ({ repo, id, failed }: { repo: string; id: number; failed: boolean }) => {
       finished.delete(`${repo}#${id}`)
       try {
-        return await gh(["run", "rerun", String(id), "--repo", repo, ...(failed ? ["--failed"] : [])])
+        return await gh(repo, ["run", "rerun", String(id), "--repo", ghRepo(repo), ...(failed ? ["--failed"] : [])])
       } finally {
         runs.clear()
         deps.runChanged(repo, id)
@@ -524,37 +534,39 @@ export function createGitHub(deps: Deps) {
 
     cancelRun: async ({ repo, id }: { repo: string; id: number }) => {
       try {
-        return await gh(["run", "cancel", String(id), "--repo", repo])
+        return await gh(repo, ["run", "cancel", String(id), "--repo", ghRepo(repo)])
       } finally {
         runs.clear()
         deps.runChanged(repo, id)
       }
     },
 
-    inbox: ({ fresh }: { fresh: boolean }) => {
-      if (!fresh && inbox.cached && Date.now() - inbox.cached.time < INBOX_TTL) return inbox.cached.value
-      const value = readInbox()
-      inbox.cached = { time: Date.now(), value }
+    inbox: ({ fresh, host }: { fresh: boolean; host: string }) => {
+      const cached = inbox.get(host)
+      if (!fresh && cached && Date.now() - cached.time < INBOX_TTL) return cached.value
+      const value = readInbox(host)
+      inbox.set(host, { time: Date.now(), value })
       return value
     },
 
-    markRead: async ({ thread }: { thread: string | null }) => {
+    markRead: async ({ thread, host }: { thread: string | null; host: string }) => {
+      const base = ["api", "--hostname", host]
       try {
-        return await gh(thread ? ["api", "-X", "PATCH", `notifications/threads/${thread}`] : ["api", "-X", "PUT", "notifications", "-F", "read=true"])
+        return await deps.gh(host, thread ? [...base, "-X", "PATCH", `notifications/threads/${thread}`] : [...base, "-X", "PUT", "notifications", "-F", "read=true"])
       } finally {
-        inbox.cached = undefined
+        inbox.delete(host)
         deps.inboxChanged()
       }
     },
 
     /** Each number's kind, title, state, labels and assignees; numbers that do not exist are left out. */
     itemsInfo: async (repo: string, numbers: readonly number[]): Promise<Map<number, ItemInfo>> => {
-      const [owner, name] = apiPath(repo, "").split("/").slice(1, 3)
+      const { owner, name } = requireRepo(repo)
       const wanted = [...new Set(numbers)].filter((number) => Number.isSafeInteger(number) && number > 0)
       const read = async (list: readonly number[]): Promise<Map<number, ItemInfo>> => {
         if (list.length === 0) return new Map()
         const fields = list.map((number) => `n${number}:issueOrPullRequest(number:${number}){${ITEM_INFO}}`).join(" ")
-        const output = await graphql(`query($owner:String!,$name:String!){repository(owner:$owner,name:$name){${fields}}}`, { owner: owner ?? "", name: name ?? "" }).catch(
+        const output = await graphql(repo, `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){${fields}}}`, { owner, name }).catch(
           (error: unknown) => {
             // One missing number fails the whole query; ask again without the ones GitHub named.
             const missing = [...message(error).matchAll(/repository\.n(\d+)|with the number of (\d+)/g)].map((match) => Number(match[1] ?? match[2]))
@@ -592,25 +604,25 @@ export function createGitHub(deps: Deps) {
     addComment: (repo: string, number: number, body: string) =>
       change(repo, number, async () => {
         // SAFETY: GitHub answers the created comment.
-        const created = JSON.parse(await deps.send("POST", apiPath(repo, `issues/${number}/comments`), { body })) as { id: number; html_url: string }
+        const created = JSON.parse(await deps.send(hostOf(repo), "POST", apiPath(repo, `issues/${number}/comments`), { body })) as { id: number; html_url: string }
         return { id: created.id, url: created.html_url }
       }),
 
-    deleteComment: (repo: string, number: number, id: number) => change(repo, number, () => deps.send("DELETE", apiPath(repo, `issues/comments/${id}`))),
+    deleteComment: (repo: string, number: number, id: number) => change(repo, number, () => deps.send(hostOf(repo), "DELETE", apiPath(repo, `issues/comments/${id}`))),
 
     /** Closes an issue with a reason, or a pull request; returns the comment it had to post for an older gh's duplicate. */
     closeItem: (repo: string, number: number, item: "issue" | "pr", reason: "completed" | "not_planned" | "duplicate", duplicateOf?: number) =>
       change(repo, number, async (): Promise<{ commentId?: number; url?: string }> => {
-        if (item === "pr") return deps.send("PATCH", apiPath(repo, `pulls/${number}`), { state: "closed" }).then(() => ({}))
-        const close = (why: "completed" | "not_planned") => deps.send("PATCH", apiPath(repo, `issues/${number}`), { state: "closed", state_reason: why }).then(() => ({}))
+        if (item === "pr") return deps.send(hostOf(repo), "PATCH", apiPath(repo, `pulls/${number}`), { state: "closed" }).then(() => ({}))
+        const close = (why: "completed" | "not_planned") => deps.send(hostOf(repo), "PATCH", apiPath(repo, `issues/${number}`), { state: "closed", state_reason: why }).then(() => ({}))
         if (reason !== "duplicate" || !duplicateOf) return close(reason === "not_planned" ? "not_planned" : "completed")
-        return gh(["issue", "close", String(number), "--repo", repo, "--duplicate-of", String(duplicateOf)]).then(
+        return gh(repo, ["issue", "close", String(number), "--repo", ghRepo(repo), "--duplicate-of", String(duplicateOf)]).then(
           () => ({}),
           async (error: unknown) => {
             if (!/unknown flag/i.test(message(error))) throw error
             // gh before --duplicate-of: GitHub reads "Duplicate of #N" as marking the duplicate.
             // SAFETY: GitHub answers the created comment.
-            const created = JSON.parse(await deps.send("POST", apiPath(repo, `issues/${number}/comments`), { body: `Duplicate of #${duplicateOf}` })) as { id: number; html_url: string }
+            const created = JSON.parse(await deps.send(hostOf(repo), "POST", apiPath(repo, `issues/${number}/comments`), { body: `Duplicate of #${duplicateOf}` })) as { id: number; html_url: string }
             await close("not_planned")
             return { commentId: created.id, url: created.html_url }
           },
@@ -618,31 +630,33 @@ export function createGitHub(deps: Deps) {
       }, item === "pr" ? { state: "CLOSED" } : { state: "CLOSED", reason: reason === "duplicate" && !duplicateOf ? "completed" : reason }),
 
     reopenItem: (repo: string, number: number, item: "issue" | "pr") =>
-      change(repo, number, () => deps.send("PATCH", apiPath(repo, `${item === "pr" ? "pulls" : "issues"}/${number}`), { state: "open" }), { state: "OPEN" }),
+      change(repo, number, () => deps.send(hostOf(repo), "PATCH", apiPath(repo, `${item === "pr" ? "pulls" : "issues"}/${number}`), { state: "open" }), { state: "OPEN" }),
 
     /** Adds and removes labels or assignees through the issues API, which covers pull requests too. */
     editPeople: (repo: string, number: number, kind: "labels" | "assignees", add: readonly string[], remove: readonly string[]) =>
       change(repo, number, async () => {
+        const host = hostOf(repo)
         const path = apiPath(repo, `issues/${number}/${kind}`)
-        if (add.length > 0) await deps.send("POST", path, { [kind]: add })
+        if (add.length > 0) await deps.send(host, "POST", path, { [kind]: add })
         if (remove.length === 0) return
-        if (kind === "assignees") return void (await deps.send("DELETE", path, { assignees: remove }))
-        await Promise.all(remove.map((label) => deps.send("DELETE", `${path}/${encodeURIComponent(label)}`)))
+        if (kind === "assignees") return void (await deps.send(host, "DELETE", path, { assignees: remove }))
+        await Promise.all(remove.map((label) => deps.send(host, "DELETE", `${path}/${encodeURIComponent(label)}`)))
       }),
 
     /** The signed-in user's login, for `@me`. */
-    viewer: () => {
+    viewer: (host: string) => {
+      const known = viewer.get(host)
+      if (known) return known
       // SAFETY: GitHub's user endpoint answers `login`.
-      viewer.value ??= deps.rest("user").then((output) => (JSON.parse(output) as { login: string }).login)
-      viewer.value.catch(() => (viewer.value = undefined))
-      return viewer.value
+      const value = deps.rest(host, "user").then((output) => (JSON.parse(output) as { login: string }).login)
+      viewer.set(host, value)
+      value.catch(() => viewer.delete(host))
+      return value
     },
 
     /** Drops cached CI runs, for example after a push starts new ones. */
     forgetRuns: () => runs.clear(),
-    forgetInbox: () => {
-      inbox.cached = undefined
-    },
+    forgetInbox: () => inbox.clear(),
   }
 }
 
@@ -779,7 +793,7 @@ interface GhNotification {
   repository: { full_name: string; html_url: string }
 }
 
-function parseNotifications(output: string): InboxEntry[] {
+function parseNotifications(host: string, output: string): InboxEntry[] {
   // SAFETY: the notifications REST API returns these fields.
   const list = JSON.parse(output || "[]") as GhNotification[]
   return list.map((item) => {
@@ -787,7 +801,7 @@ function parseNotifications(output: string): InboxEntry[] {
     const kind = item.subject.type === "PullRequest" ? "pr" : item.subject.type === "Issue" ? "issue" : "other"
     return {
       thread: item.id,
-      repo: item.repository.full_name,
+      repo: qualified(host, item.repository.full_name),
       number: number ? Number(number) : null,
       kind,
       title: item.subject.title,
@@ -799,12 +813,10 @@ function parseNotifications(output: string): InboxEntry[] {
   })
 }
 
-/** A REST path under a repository; the name comes from links and the window, so it must not climb out of `repos/`. */
-export function apiPath(repo: string, path: string) {
-  const [owner, name, ...rest] = repo.split("/")
-  const part = (value: string | undefined) => !!value && /^[\w.-]+$/.test(value) && value !== "." && value !== ".."
-  if (rest.length > 0 || !part(owner) || !part(name)) throw new Error(`"${repo}" is not a GitHub repository name.`)
-  return `repos/${repo}/${path}`
+/** A repository name GitHub answered with, `owner/name`, as the panel names it on `host`. */
+function qualified(host: string, nameWithOwner: string) {
+  const [owner = "", name = ""] = nameWithOwner.split("/")
+  return repoString(host, owner, name)
 }
 
 /** Sets a cache entry as the newest one and drops the oldest beyond `size`, so long-running servers do not grow. */

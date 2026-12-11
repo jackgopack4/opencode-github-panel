@@ -1,3 +1,4 @@
+import { normalizeHost, parseRepo, repoFromGh } from "./repo"
 import type { AgentAction, AgentKind, AgentPayload, CloseReason } from "./schemas"
 
 // The agent's GitHub actions as plain data: what a tool call asks for, what a shell command did, what undoes what, and
@@ -56,9 +57,10 @@ function optionalBody(body: unknown): AgentPayload {
   return text ? { body: text } : {}
 }
 
+/** Checks a typed repository and returns it as typed: `owner/name`, or `host/owner/name` on a GitHub Enterprise server. */
 export function checkRepo(repo: unknown) {
-  if (typeof repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repo.trim()) || /(^|\/)\.\.?($|\/)/.test(repo.trim()))
-    throw new Error("`repo` must look like owner/name, such as octocat/hello-world.")
+  if (typeof repo !== "string" || !parseRepo(repo))
+    throw new Error("`repo` must look like owner/name, such as octocat/hello-world, or host/owner/name on a GitHub Enterprise server.")
   return repo.trim()
 }
 
@@ -414,7 +416,8 @@ export function parseShell(command: string): ShellGh[] {
     const target = targetOf(positional[0] ?? "")
     if (!target) return []
     const flagRepo = flags.get("-R")?.at(-1) ?? flags.get("--repo")?.at(-1)
-    const repo = target.repo ?? repoName(flagRepo) ?? repoName(ghRepo)
+    // A repository gh was given without a host is on GH_HOST, which the caller resolves; `repo` stays bare here.
+    const repo = target.repo ?? repoFromGh(flagRepo) ?? repoFromGh(ghRepo) ?? null
     const group = verbAt.group === "pr" ? "pr" : "issue"
     const line = tokens.map((token) => (/^[\w@%+=:,./#-]+$/.test(token) ? token : JSON.stringify(token))).join(" ")
     return [{ group, verb: verbAt.verb, number: target.number, repo, cd: where.cd, ...shellKind(verbAt.verb, flags, line) }]
@@ -451,18 +454,11 @@ function shellKind(verb: string, flags: ReadonlyMap<string, string[]>, command: 
 }
 
 function targetOf(arg: string) {
-  const url = /^https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(?:issues|pull)\/(\d+)(?:[/?#].*)?$/.exec(arg)
-  if (url?.[1] && url[2]) return { repo: url[1], number: Number(url[2]) }
+  const url = /^https?:\/\/([a-z0-9][a-z0-9.-]*(?::\d+)?)\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/(\d+)(?:[/?#].*)?$/i.exec(arg)
+  if (url?.[1] && url[2] && url[3] && url[4]) return { repo: `${normalizeHost(url[1])}/${url[2]}/${url[3]}`, number: Number(url[4]) }
   const number = /^#?(\d+)$/.exec(arg)?.[1]
   if (!number || !Number.isSafeInteger(Number(number)) || Number(number) <= 0) return undefined
   return { repo: null, number: Number(number) }
-}
-
-/** `owner/repo` from gh's `[HOST/]OWNER/REPO`. */
-function repoName(value: string | undefined) {
-  const parts = value?.replace(/^https?:\/\//, "").replace(/\.git$/, "").split("/").filter(Boolean) ?? []
-  const name = parts.slice(-2).join("/")
-  return parts.length >= 2 && /^[\w.-]+\/[\w.-]+$/.test(name) ? name : null
 }
 
 /** A command line split into simple commands, each as its words with quotes removed. */

@@ -144,11 +144,15 @@ describe("parseShell", () => {
     expect(chained).toMatchObject({ group: "issue", verb: "reopen", number: 3, repo: "octo/repo", kind: "reopen" })
     expect(second).toMatchObject({ group: "pr", verb: "comment", number: 4, repo: "a/b", kind: "comment" })
     expect(parseShell("gh issue close https://github.com/o/r/issues/77 --duplicate-of 70")[0]).toMatchObject({
-      repo: "o/r",
+      repo: "github.com/o/r",
       number: 77,
       payload: { reason: "duplicate", duplicateOf: 70 },
     })
-    expect(parseShell("gh issue close 5 --repo=github.com/o/r")[0]?.repo).toBe("o/r")
+    expect(parseShell("gh issue close 5 --repo=github.com/o/r")[0]?.repo).toBe("github.com/o/r")
+    // A host is kept as written, so the caller can tell it from a bare name that means "the server of this directory".
+    expect(parseShell("gh issue close https://github.sc-corp.net/snap/tool/issues/8")[0]?.repo).toBe("github.sc-corp.net/snap/tool")
+    expect(parseShell("gh -R github.sc-corp.net/snap/tool issue close 8")[0]?.repo).toBe("github.sc-corp.net/snap/tool")
+    expect(parseShell("GH_REPO=https://ghe.local/o/r.git gh pr merge 3")[0]?.repo).toBe("ghe.local/o/r")
   })
 
   test("follows cd, and gives up on a directory it cannot tell", () => {

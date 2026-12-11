@@ -4,6 +4,7 @@ import type { Plugin } from "@opencode/plugin"
 import type { Backend, BackendDeps, BackendKit } from "./backend"
 import { diffText, editDraft, MAX_COMMENTS, parseReview, placementError, splitDrift, withMoved } from "./draft"
 import { checkRepo } from "./plan"
+import { resolveRepo } from "./repo"
 import { DraftReview, type DiffSide, type ReviewEvent } from "./schemas"
 
 // One read-modify-write of a draft at a time.
@@ -55,10 +56,10 @@ export function createReview(input: { ctx: Plugin.Context; backend: Backend; kit
   }
 
   const repoOf = async (sessionID: string, repo: string | null) => {
-    if (repo) return repo
     const session = await ctx.session.get({ sessionID }).catch(() => undefined)
     const directory = resolve(session ? join(session.location.directory, session.subpath ?? "") : ctx.location.directory)
     const found = await input.kit.repoOf(directory).catch(() => null)
+    if (repo) return resolveRepo(repo, found)
     if (!found) throw new Error("This session's directory has no GitHub remote; pass `repo` as owner/name.")
     return found
   }

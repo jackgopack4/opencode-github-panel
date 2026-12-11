@@ -5,6 +5,7 @@ import { Option, Schema, type JsonSchema } from "effect"
 import type { Plugin } from "@opencode/plugin"
 import type { Backend, BackendDeps, BackendKit } from "./backend"
 import { itemContext } from "./context"
+import { hostOf, resolveRepo } from "./repo"
 import { backoff, blocker, checkRepo, describe, edits, expand, MAX_BATCH, parseShell, parseWrite, settle, triageProgress, undoFor, type Proposal, type WriteKind } from "./plan"
 import { AgentQueue, type AgentAction, type AgentPayload, type AgentResult, type SearchItem, type TriageStart } from "./schemas"
 
@@ -145,7 +146,8 @@ export function createAgent(input: { ctx: Plugin.Context; backend: Backend; kit:
   }
 
   const requireRepo = async (repo: string | null, sessionID: string) => {
-    const found = repo ?? (await repoOfSession(sessionID))
+    const session = await repoOfSession(sessionID)
+    const found = repo ? resolveRepo(repo, session) : session
     if (!found) throw new Error("This session's directory has no GitHub remote; pass `repo` as owner/name.")
     return found
   }
@@ -267,7 +269,7 @@ export function createAgent(input: { ctx: Plugin.Context; backend: Backend; kit:
       return { ...progress.result, ...(await comment()) }
     }
     if (action.kind === "label" || action.kind === "assign") {
-      const me = [...(payload.add ?? []), ...(payload.remove ?? [])].includes("@me") ? await github.viewer() : ""
+      const me = [...(payload.add ?? []), ...(payload.remove ?? [])].includes("@me") ? await github.viewer(hostOf(repo)) : ""
       const names = (list: readonly string[] | undefined) => (list ?? []).map((name) => (name === "@me" ? me : name))
       const present = action.kind === "label" ? info.labels : info.assignees
       const has = (name: string) => present.find((item) => item.toLowerCase() === name.toLowerCase())
@@ -452,10 +454,11 @@ export function createAgent(input: { ctx: Plugin.Context; backend: Backend; kit:
     if (found.length === 0) return
     // Without --repo, gh uses the repository of the directory the command ran in.
     const resolved = await Promise.all(
-      found.map(async (entry) => ({
-        ...entry,
-        repo: entry.repo ?? (entry.cd === "?" ? null : await repoOfSession(sessionID, workdir ?? ".", (entry.cd ?? ".").replace(/^~(?=\/|$)/, homedir()))),
-      })),
+      found.map(async (entry) => {
+        const here = entry.cd === "?" ? null : await repoOfSession(sessionID, workdir ?? ".", (entry.cd ?? ".").replace(/^~(?=\/|$)/, homedir()))
+        // A repository gh was given without a host is on the server of the directory it ran in (or GH_HOST, usually the same).
+        return { ...entry, repo: entry.repo ? resolveRepo(entry.repo, here ?? (await repoOfSession(sessionID))) : here }
+      }),
     )
     const known = resolved.flatMap((entry) => (entry.repo ? [{ ...entry, repo: entry.repo }] : []))
     const infos = new Map(
@@ -568,7 +571,7 @@ export function createAgent(input: { ctx: Plugin.Context; backend: Backend; kit:
     agentTriage: async ({ sessionID, triage }: { sessionID: string; triage: TriageStart }) => {
       const now = Date.now()
       await update(sessionID, (queue) => ({ ...queue, triage: { ...triage, round: 1, reviewed: [], checkedAt: now, createdAt: now } }))
-      await index(checkRepo(triage.repo), sessionID)
+      await index(resolveRepo(checkRepo(triage.repo), null), sessionID)
       return "Triage started."
     },
     agentEdit: async (edit: {

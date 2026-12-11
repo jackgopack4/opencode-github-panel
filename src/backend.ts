@@ -4,7 +4,8 @@ import { readdir, readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { basename, delimiter, isAbsolute, join } from "node:path"
 import type { events, Issues, Item, methods, Overview, PullRequest, Pulls } from "./schemas"
-import { apiPath, createGitHub, remember } from "./github"
+import { createGitHub, remember } from "./github"
+import { apiPath, apiUrl, DEFAULT_HOST, ghRepo, graphqlUrl, hostOf, normalizeHost, repoString, requireRepo } from "./repo"
 import { BRANCH_FORMAT, ITEM_QUERY, VIEWER_FIELDS, viewerCan, LOG_FORMAT, parseBranches, parseGqlItem, parseIssues, parseLog, parseRemote, parseStatus, parseWorktrees, FIELD, type GqlItem } from "./git"
 
 const ISSUE_FIELDS = "number,title,state,url,author,labels,assignees,updatedAt"
@@ -122,41 +123,44 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
     })
 
   const git = (cwd: string, args: readonly string[], signal?: AbortSignal) => run("git", args, cwd, { signal })
-  const gh = (cwd: string, args: readonly string[], signal?: AbortSignal) => run("gh", args, cwd, { signal })
+  // GH_HOST is set on many machines for the one server they use at work; every gh call names its own, so a github.com
+  // repository never goes to the enterprise server or the other way round.
+  const gh = (cwd: string, args: readonly string[], signal?: AbortSignal, host?: string) =>
+    run("gh", args, cwd, { signal, ...(host ? { env: { GH_HOST: host } } : {}) })
   // A question whose failure is an answer, such as a ref that does not exist: empty output, and nothing logged.
   const probe = (cwd: string, args: readonly string[], signal?: AbortSignal) => run("git", args, cwd, { signal, quiet: true }).catch(() => "")
 
-  // GitHub over HTTPS with the token gh keeps, on one kept-alive connection: a gh process per request costs a process
-  // start and a new TLS handshake, about half a second each on Windows. Without a token (gh signed out, or a gh too old
-  // for `auth token`) the callers fall back to gh itself.
-  const token: { value?: Promise<string | null>; at: number } = { at: 0 }
-  const readToken = () =>
-    run("gh", ["auth", "token"], homedir(), { quiet: true }).then(
+  // GitHub over HTTPS with the token gh keeps for each host, on one kept-alive connection per server: a gh process per
+  // request costs a process start and a new TLS handshake, about half a second each on Windows. Without a token (gh
+  // signed out of that host, or a gh too old for `auth token`) the callers fall back to gh itself.
+  const tokens = new Map<string, { value?: Promise<string | null>; at: number }>()
+  const readToken = (host: string) =>
+    run("gh", ["auth", "token", "--hostname", host], homedir(), { quiet: true }).then(
       (output) => output.trim() || null,
       () => null,
     )
-  const githubToken = () => {
-    const known = token.value
-    if (known && Date.now() - token.at <= TOKEN_TTL) return known
-    token.at = Date.now()
-    const next = readToken()
+  const githubToken = (host: string) => {
+    const state = tokens.get(host) ?? { at: 0 }
+    tokens.set(host, state)
+    const known = state.value
+    if (known && Date.now() - state.at <= TOKEN_TTL) return known
+    state.at = Date.now()
+    const next = readToken(host)
     // An old token keeps serving while the new one is read: gh takes half a second to start on Windows, and a token that
     // went bad meanwhile answers 401, which reads it again at once.
     if (!known) {
-      token.value = next
+      state.value = next
       return next
     }
     void next.then((value) => {
-      token.value = Promise.resolve(value)
+      state.value = Promise.resolve(value)
     })
     return known
   }
-  // Read now, so the panel's first GitHub request does not wait for gh to start.
-  void githubToken()
-  const https = async (path: string, init: { method?: string; body?: string; signal?: AbortSignal }, retried = false): Promise<string | undefined> => {
-    const secret = await githubToken()
+  const https = async (host: string, url: string, init: { method?: string; body?: string; signal?: AbortSignal }, retried = false): Promise<string | undefined> => {
+    const secret = await githubToken(host)
     if (!secret) return undefined
-    const response = await fetch(`https://api.github.com/${path}`, {
+    const response = await fetch(url, {
       method: init.method ?? "GET",
       headers: {
         Authorization: `Bearer ${secret}`,
@@ -169,8 +173,9 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
     })
     // A token gh has since replaced (signed in again, refreshed): read it again once.
     if (response.status === 401 && !retried) {
-      token.value = undefined
-      return https(path, init, true)
+      const state = tokens.get(host)
+      if (state) state.value = undefined
+      return https(host, url, init, true)
     }
     const text = await response.text()
     if (response.ok) return text
@@ -182,16 +187,18 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
         return text
       }
     })()
-    throw new Error(`GitHub: ${detail.slice(0, 500) || response.statusText} (HTTP ${response.status})`)
+    throw new Error(`GitHub${host === DEFAULT_HOST ? "" : ` (${host})`}: ${detail.slice(0, 500) || response.statusText} (HTTP ${response.status})`)
   }
+  const restUrl = (host: string, path: string) => `${apiUrl(host)}/${path}`
   /** A GraphQL query; throws on errors, as `gh api graphql` does. */
-  const graphql = async (query: string, variables: Record<string, string | number>, signal?: AbortSignal): Promise<string> => {
-    const direct = await https("graphql", { method: "POST", body: JSON.stringify({ query, variables }), signal })
+  const graphql = async (host: string, query: string, variables: Record<string, string | number>, signal?: AbortSignal): Promise<string> => {
+    const direct = await https(host, graphqlUrl(host), { method: "POST", body: JSON.stringify({ query, variables }), signal })
     if (direct === undefined)
       return gh(
         homedir(),
-        ["api", "graphql", "-f", `query=${query}`, ...Object.entries(variables).flatMap(([key, value]) => [typeof value === "number" ? "-F" : "-f", `${key}=${value}`])],
+        ["api", "graphql", "--hostname", host, "-f", `query=${query}`, ...Object.entries(variables).flatMap(([key, value]) => [typeof value === "number" ? "-F" : "-f", `${key}=${value}`])],
         signal,
+        host,
       )
     // SAFETY: GraphQL responses carry `errors` as a list of messages when something failed.
     const errors = (JSON.parse(direct) as { errors?: { message: string }[] }).errors
@@ -199,15 +206,33 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
     return direct
   }
   /** A REST write with an optional JSON body, raw JSON back; gh when there is no token. */
-  const send = async (method: "POST" | "PATCH" | "DELETE", path: string, body?: unknown) => {
+  const send = async (host: string, method: "POST" | "PATCH" | "DELETE", path: string, body?: unknown) => {
     const json = body === undefined ? undefined : JSON.stringify(body)
     return (
-      (await https(path, { method, body: json })) ??
-      run("gh", ["api", "-X", method, path, ...(json === undefined ? [] : ["--input", "-"])], homedir(), { input: json })
+      (await https(host, restUrl(host, path), { method, body: json })) ??
+      run("gh", ["api", "--hostname", host, "-X", method, path, ...(json === undefined ? [] : ["--input", "-"])], homedir(), { input: json, env: { GH_HOST: host } })
     )
   }
   /** A REST read, raw JSON; gh when there is no token. */
-  const rest = async (path: string, signal?: AbortSignal) => (await https(path, { signal })) ?? gh(homedir(), ["api", path], signal)
+  const rest = async (host: string, path: string, signal?: AbortSignal) =>
+    (await https(host, restUrl(host, path), { signal })) ?? gh(homedir(), ["api", "--hostname", host, path], signal, host)
+
+  // The servers whose remotes count as GitHub: github.com, the ones gh is signed in to, and GH_HOST. Any other host (GitLab,
+  // Bitbucket, a self-hosted git) is not asked for pull requests. Read again now and then, since signing in adds one.
+  const hostList: { value?: Promise<Set<string>>; at: number } = { at: 0 }
+  const knownHosts = () => {
+    if (hostList.value && Date.now() - hostList.at < FACTS_TTL) return hostList.value
+    hostList.at = Date.now()
+    hostList.value = run("gh", ["auth", "status", "--json", "hosts"], homedir(), { quiet: true, ok: () => true })
+      .then((output) => {
+        // SAFETY: `gh auth status --json hosts` answers an object keyed by host name.
+        const parsed = (JSON.parse(output) as { hosts?: Record<string, unknown> }).hosts ?? {}
+        return withDefaults(Object.keys(parsed))
+      })
+      // A gh without --json (it prints an error, not JSON) or no gh at all: the defaults still work.
+      .catch(() => withDefaults([]))
+    return hostList.value
+  }
 
   const mutate = <T>(cwd: string, work: () => Promise<T>, remote = false) => {
     facts.clear()
@@ -252,9 +277,10 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
   const readRemote = async (cwd: string) => {
     const names = (await probe(cwd, ["remote"])).split("\n").filter(Boolean)
     const ordered = [...names.filter((name) => name === "origin"), ...names.filter((name) => name !== "origin")]
+    const hosts = await knownHosts()
     for (const name of ordered) {
       const parsed = parseRemote(name, await probe(cwd, ["remote", "get-url", name]))
-      if (parsed) return parsed
+      if (parsed && hosts.has(parsed.host)) return parsed
     }
     return null
   }
@@ -262,7 +288,7 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
   // The repository the panel lists pull requests of. Without --repo, gh picks its own default, such as an `upstream`
   // remote, and #12 there is another pull request.
   const repoOf = async (cwd: string, repo: string | null) =>
-    repo ?? (await remote(cwd).then((found) => (found ? `${found.owner}/${found.repo}` : null)))
+    repo ?? (await remote(cwd).then((found) => (found ? repoString(found.host, found.owner, found.repo) : null)))
 
   const defaultBranch = (cwd: string, remoteName: string | undefined) => fact(`default:${cwd}:${remoteName ?? ""}`, () => readDefaultBranch(cwd, remoteName))
   const readDefaultBranch = async (cwd: string, remoteName: string | undefined) => {
@@ -287,8 +313,8 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
   }
 
   // Every variable is a string, passed raw with -f: a branch name never reaches the query text.
-  const queryPulls = (cwd: string, body: string, variables: Record<string, string>, signal?: AbortSignal) =>
-    graphql(body, variables, signal).then((output) => {
+  const queryPulls = (host: string, body: string, variables: Record<string, string>, signal?: AbortSignal) =>
+    graphql(host, body, variables, signal).then((output) => {
       // SAFETY: the queries select PULL_FRAGMENT fields under connections with `nodes`.
       const data = (JSON.parse(output) as { data: Record<string, unknown> }).data
       return pullNodes(data)
@@ -297,12 +323,12 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
   // The repository's open pull requests, for branch badges: GitHub takes seconds to list them, so the last list is used
   // while a new one loads in the background, and the next read picks it up.
   const openPulls = new Map<string, { at: number; value: readonly PullRequest[]; loading?: Promise<void> }>()
-  const openPullsOf = (cwd: string, owner: { owner: string; name: string }, key: string, fresh: boolean) => {
+  const openPullsOf = (cwd: string, host: string, owner: { owner: string; name: string }, key: string, fresh: boolean) => {
     const known = openPulls.get(key) ?? { at: 0, value: [] }
     openPulls.set(key, known)
     if (!known.loading && (fresh || Date.now() - known.at > OPEN_PULLS_TTL))
       known.loading = queryPulls(
-        cwd,
+        host,
         `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:50,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{${PULL_FRAGMENT}}}}}`,
         owner,
       ).then(
@@ -323,13 +349,13 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
   const readPulls = async (cwd: string, signal?: AbortSignal, fresh = false): Promise<Pulls> => {
     const repo = await remote(cwd)
     if (!repo) return { error: "No GitHub remote found for this repository.", items: [] }
-    const name = `${repo.owner}/${repo.repo}`
+    const name = repoString(repo.host, repo.owner, repo.repo)
     const branch = (await probe(cwd, ["branch", "--show-current"])).trim()
-    const query = (body: string, variables: Record<string, string>) => queryPulls(cwd, body, variables, signal)
+    const query = (body: string, variables: Record<string, string>) => queryPulls(repo.host, body, variables, signal)
     const owner = { owner: repo.owner, name: repo.repo }
     // Small requests in parallel: on a busy repository one big query times out, and one slow part should not hold the
     // others. Only the current branch's and the user's own pull requests carry their check state.
-    openPullsOf(cwd, owner, name, fresh)
+    openPullsOf(cwd, repo.host, owner, name, fresh)
     const results = await Promise.allSettled([
       branch
         ? query(
@@ -338,7 +364,7 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
           )
         : Promise.resolve([]),
       query(`query($q:String!){search(query:$q,type:ISSUE,first:30){nodes{... on PullRequest{${PULL_FRAGMENT} ${ROLLUP}}}}}`, {
-        q: `repo:${name} is:pr author:@me sort:updated-desc`,
+        q: `repo:${repo.owner}/${repo.repo} is:pr author:@me sort:updated-desc`,
       }),
       Promise.resolve(openPulls.get(name)?.value ?? []),
     ])
@@ -356,7 +382,7 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
   const readBranchPulls = async (cwd: string, names: readonly string[], fresh: boolean): Promise<Pulls> => {
     const repo = await remote(cwd)
     if (!repo) return { error: "No GitHub remote found for this repository.", items: [] }
-    const key = (branch: string) => `${repo.owner}/${repo.repo}\n${branch}`
+    const key = (branch: string) => `${repoString(repo.host, repo.owner, repo.repo)}\n${branch}`
     const wanted = [...new Set(names)].filter(Boolean)
     const stale = wanted.filter((branch) => {
       const cached = heads.get(key(branch))
@@ -367,7 +393,7 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
         .map((_, index) => `b${index}:pullRequests(headRefName:$b${index},first:3,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{${PULL_FRAGMENT}}}`)
         .join(" ")
       const declared = chunk.map((_, index) => `,$b${index}:String!`).join("")
-      const value = queryPulls(cwd, `query($owner:String!,$name:String!${declared}){repository(owner:$owner,name:$name){${fields}}}`, {
+      const value = queryPulls(repo.host, `query($owner:String!,$name:String!${declared}){repository(owner:$owner,name:$name){${fields}}}`, {
         owner: repo.owner,
         name: repo.repo,
         ...Object.fromEntries(chunk.map((branch, index) => [`b${index}`, branch])),
@@ -418,8 +444,8 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
 
   // One GraphQL request, where gh needed a request to tell an issue from a pull request and a process for the rest.
   const readItem = async (repo: string, number: number): Promise<Item> => {
-    const [owner, name] = apiPath(repo, "").split("/").slice(1, 3)
-    const output = await graphql(ITEM_QUERY, { owner: owner ?? "", name: name ?? "", number })
+    const { host, owner, name } = requireRepo(repo)
+    const output = await graphql(host, ITEM_QUERY, { owner, name, number })
     // SAFETY: ITEM_QUERY selects the fields GqlItem describes.
     const node = (JSON.parse(output) as { data: { repository: { issueOrPullRequest: GqlItem | null } | null } }).data.repository?.issueOrPullRequest
     if (!node) throw new Error(`${repo}#${number} does not exist or cannot be read.`)
@@ -448,11 +474,11 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
   }
 
   const github = createGitHub({
-    gh: (args) => gh(home, args),
-    graphql: (query, variables) => graphql(query, variables),
-    rest: (path) => rest(path),
+    gh: (host, args) => gh(home, args, undefined, host),
+    graphql: (host, query, variables) => graphql(host, query, variables),
+    rest: (host, path) => rest(host, path),
     send,
-    ghInput: (args, input) => run("gh", args, home, { input }),
+    ghInput: (host, args, input) => run("gh", args, home, { input, env: { GH_HOST: host } }),
     changed: itemChanged,
     runChanged: (repo, id) => deps.emit("run", { repo, id }),
     inboxChanged: () => deps.emit("inbox", {}),
@@ -615,10 +641,10 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
       const value = (async (): Promise<Issues> => {
         const repo = await remote(cwd)
         if (!repo) return { error: "No GitHub remote found for this repository.", items: [] }
-        const args = ["issue", "list", "--repo", `${repo.owner}/${repo.repo}`, "--state", state, "--limit", "60", "--json", ISSUE_FIELDS]
+        const args = ["issue", "list", "--repo", ghRepo(repoString(repo.host, repo.owner, repo.repo)), "--state", state, "--limit", "60", "--json", ISSUE_FIELDS]
         if (mine) args.push("--assignee", "@me")
         if (search.trim()) args.push("--search", search.trim())
-        return gh(cwd, args).then(
+        return gh(cwd, args, undefined, repo.host).then(
           (output) => ({ error: null, items: parseIssues(output) }),
           (error: unknown) => ({ error: ghError(error), items: [] }),
         )
@@ -642,11 +668,11 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
       })
       return value
     },
-    comment: ({ repo, number, body }) => changeItem(repo, number, () => send("POST", apiPath(repo, `issues/${number}/comments`), { body }).then(() => "")),
+    comment: ({ repo, number, body }) => changeItem(repo, number, () => send(hostOf(repo), "POST", apiPath(repo, `issues/${number}/comments`), { body }).then(() => "")),
     setState: ({ repo, number, kind, open, reason, duplicateOf, comment }) =>
       changeItem(repo, number, async () => {
         const note = comment?.trim()
-        const post = () => send("POST", apiPath(repo, `issues/${number}/comments`), { body: note })
+        const post = () => send(hostOf(repo), "POST", apiPath(repo, `issues/${number}/comments`), { body: note })
         if (!open && note) await post()
         if (!open) await github.closeItem(repo, number, kind, reason ?? "completed", duplicateOf)
         if (open) await github.reopenItem(repo, number, kind)
@@ -656,7 +682,7 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
     createIssue: async ({ cwd, title, body }) => {
       const repo = await remote(cwd)
       if (!repo) throw new Error("No GitHub remote found for this repository.")
-      const output = await gh(cwd, ["issue", "create", "--repo", `${repo.owner}/${repo.repo}`, "--title", title, "--body", body])
+      const output = await gh(cwd, ["issue", "create", "--repo", ghRepo(repoString(repo.host, repo.owner, repo.repo)), "--title", title, "--body", body], undefined, repo.host)
       issues.clear()
       return output.trim().split("\n").reverse().find((line) => line.startsWith("https://")) ?? output.trim()
     },
@@ -802,7 +828,7 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
         const output = await gh(cwd, [
           "pr",
           "create",
-          ...(repo ? ["--repo", repo] : []),
+          ...(repo ? ["--repo", ghRepo(repo)] : []),
           "--title",
           title,
           "--body",
@@ -812,7 +838,7 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
           "--head",
           branch,
           ...(draft ? ["--draft"] : []),
-        ])
+        ], undefined, repo ? hostOf(repo) : undefined)
         return output.trim().split("\n").reverse().find((line) => line.startsWith("https://")) ?? output.trim()
       }, true),
     checkoutPr: ({ cwd, number, repo }) =>
@@ -820,7 +846,7 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
         cwd,
         async () => {
           const target = await repoOf(cwd, repo)
-          return gh(cwd, ["pr", "checkout", String(number), ...(target ? ["--repo", target] : [])])
+          return gh(cwd, ["pr", "checkout", String(number), ...(target ? ["--repo", ghRepo(target)] : [])], undefined, target ? hostOf(target) : undefined)
         },
         true,
       ),
@@ -832,9 +858,9 @@ export function createBackend(deps: BackendDeps): { backend: Backend; kit: Backe
           // For the repository's own pull requests GH_REPO, not --repo: with --repo, gh leaves the merged local branch.
           const output = await run(
             "gh",
-            ["pr", "merge", String(number), `--${method}`, ...(deleteBranch ? ["--delete-branch"] : []), ...(repo ? ["--repo", repo] : [])],
+            ["pr", "merge", String(number), `--${method}`, ...(deleteBranch ? ["--delete-branch"] : []), ...(repo ? ["--repo", ghRepo(repo)] : [])],
             cwd,
-            { env: target && !repo ? { GH_REPO: target } : undefined },
+            { env: target ? { GH_HOST: hostOf(target), ...(!repo ? { GH_REPO: ghRepo(target) } : {}) } : undefined },
           )
           if (target) {
             items.delete(`${target}#${number}`)
@@ -925,6 +951,14 @@ async function prTemplate(root: string) {
   if (!path) return undefined
   const text = await readFile(path, "utf8").catch(() => undefined)
   return text?.trim() ? text.slice(0, 20_000) : undefined
+}
+
+/** github.com and GH_HOST always count, even when gh cannot list its hosts (too old, or signed out). */
+function withDefaults(hosts: readonly string[]) {
+  const all = new Set([DEFAULT_HOST, ...hosts.map(normalizeHost)])
+  const configured = process.env.GH_HOST
+  if (configured) all.add(normalizeHost(configured))
+  return all
 }
 
 function ghError(reason: unknown) {

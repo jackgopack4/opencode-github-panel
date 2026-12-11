@@ -6,9 +6,10 @@ import type { InboxEntry } from "./contract"
 import { createFolds, Group } from "./fold"
 import { IssueIcon } from "./item"
 import { ago, PrIcon } from "./panel"
+import { hostOf } from "./repo"
 
 /** Notifications, review requests, assigned issues and your open pull requests across every repository. */
-export function InboxView(props: { actions: Actions; onCount?: (count: number) => void }) {
+export function InboxView(props: { actions: Actions; host: string; onCount?: (count: number) => void }) {
   const ctx = usePlugin()
   const ui = ctx.ui
   const t = ctx.t
@@ -16,8 +17,8 @@ export function InboxView(props: { actions: Actions; onCount?: (count: number) =
   const q = props.actions.queries
   const [unreadOnly, setUnreadOnly] = createSignal(true)
   const [marking, setMarking] = createSignal(false)
-  const refresh = () => q.invalidate(q.keys.inbox())
-  const inbox = latest(q.query(() => ({ ...q.options.inbox(), refetchInterval: 60_000 })))
+  const refresh = () => q.invalidate(q.keys.inbox(props.host))
+  const inbox = latest(q.query(() => ({ ...q.options.inbox(props.host), refetchInterval: 60_000 })))
   const notifications = () => (inbox.latest?.notifications ?? []).filter((entry) => !unreadOnly() || entry.unread)
 
   // Marks every notification on GitHub read, not only the ones listed here, so it asks first.
@@ -26,7 +27,7 @@ export function InboxView(props: { actions: Actions; onCount?: (count: number) =
     const ok = await ctx.dialogs.confirm({ title: t("inbox.markAll"), confirm: t("inbox.markAll") })
     if (!ok) return
     setMarking(true)
-    await props.actions.attempt(() => git.markRead({ thread: null }))
+    await props.actions.attempt(() => git.markRead({ thread: null, host: props.host }))
     setMarking(false)
   }
 
@@ -147,8 +148,9 @@ function InboxRow(props: { entry: InboxEntry; actions: Actions; grouped?: boolea
   const markRead = (quiet: boolean) => {
     const thread = props.entry.thread
     if (!thread || !props.entry.unread) return
-    if (quiet) return void git.markRead({ thread }).catch(() => undefined)
-    void props.actions.attempt(() => git.markRead({ thread }))
+    const host = hostOf(props.entry.repo)
+    if (quiet) return void git.markRead({ thread, host }).catch(() => undefined)
+    void props.actions.attempt(() => git.markRead({ thread, host }))
   }
   const open = (external: boolean) => {
     markRead(true)
