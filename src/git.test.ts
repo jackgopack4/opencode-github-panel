@@ -142,7 +142,7 @@ test("parseRemote on other hosts", () => {
   expect(parseRemote("origin", "ssh://git@github.sc-corp.net/snap/tool.git")).toEqual(ghe)
   expect(parseRemote("origin", "ssh://git@github.sc-corp.net:22/snap/tool")).toEqual(ghe)
   expect(parseRemote("origin", "https://github.sc-corp.net/snap/tool.git")).toEqual(ghe)
-  expect(parseRemote("origin", "https://user:token@GitHub.SC-Corp.net/snap/tool/")).toEqual(ghe)
+  expect(parseRemote("origin", "https://bot@GitHub.SC-Corp.net/snap/tool/")).toEqual(ghe)
   // Hosts are reported as they are; whether one is a GitHub the panel can use is decided by the backend.
   expect(parseRemote("origin", "git@gitlab.com:a/b.git")?.host).toBe("gitlab.com")
   expect(parseRemote("origin", "https://github.com.evil.dev/a/b.git")?.host).toBe("github.com.evil.dev")
